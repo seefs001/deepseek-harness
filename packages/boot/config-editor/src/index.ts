@@ -1,4 +1,5 @@
 /** Profile-owned configuration edits, serialized with Loader hot reload. */
+import { statSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
@@ -33,12 +34,80 @@ function deleteItem(document: Document, items: YAMLSeq, index: number): void {
   else document.comment = document.comment ? `${comment}\n${document.comment}` : comment
 }
 
+function fileStamp(path: string): string {
+  try {
+    const info = statSync(path)
+    return `${info.mtimeMs}:${info.size}`
+  } catch {
+    return 'missing'
+  }
+}
+
+interface CachedProfileSnapshot {
+  stamp: string
+  loaded: ReturnType<typeof loadProfileDirectory>
+  overridden: Set<string>
+  inserted: Set<string>
+  composed: Map<string, EntryOptions>
+  overridesById: Map<string, Record<string, unknown>>
+  inheritedById: Map<string, Record<string, unknown>>
+}
+
 /** Persist complete raw configs and profile rows, and apply them through the normal Loader path. */
 export class ConfigEditor extends Service {
   static inject = ['loader', 'profileContext']
 
+  private snapshotCache: CachedProfileSnapshot | undefined
+
   constructor(private readonly ownerContext: Context) {
     super(ownerContext, 'configEditor')
+  }
+
+  private profileStamp(): string {
+    const profile = this.ownerContext.profileContext
+    return [
+      profile.dir,
+      profile.installAnchor,
+      fileStamp(profile.patchPath),
+      fileStamp(join(profile.dir, 'package.json')),
+      fileStamp(join(profile.dir, 'cordis.yml')),
+      fileStamp(join(profile.dir, 'compatibility.json')),
+    ].join('|')
+  }
+
+  private cachedSnapshot(): CachedProfileSnapshot {
+    const stamp = this.profileStamp()
+    if (this.snapshotCache?.stamp === stamp) return this.snapshotCache
+    const profile = this.ownerContext.profileContext
+    const loaded = loadProfileDirectory('dsh', profile.dir, profile.installAnchor)
+    // An own config key can replace inherited config even when its value is undefined.
+    const overridden = new Set(
+      loaded.patches
+        .filter((patch): patch is PatchOptions & { id: string } => patch.insert === undefined && typeof patch.id === 'string' && Object.hasOwn(patch, 'config'))
+        .map(patch => patch.id),
+    )
+    const inserted = new Set(loaded.patches.flatMap(patch => patch.insert ?? []).map(row => row.id))
+    const composed = new Map<string, EntryOptions>()
+    for (const row of flatten(composeEntries([...loaded.layers.map(layer => layer.patches), loaded.patches]))) {
+      if (!composed.has(row.id)) composed.set(row.id, row)
+    }
+    const overridesById = new Map<string, Record<string, unknown>>()
+    for (const row of loaded.patches) {
+      if (row.id !== undefined && row.config !== undefined) {
+        overridesById.set(row.id, row.config as Record<string, unknown>)
+      }
+    }
+    const snapshot: CachedProfileSnapshot = {
+      stamp,
+      loaded,
+      overridden,
+      inserted,
+      composed,
+      overridesById,
+      inheritedById: new Map(),
+    }
+    this.snapshotCache = snapshot
+    return snapshot
   }
 
   /** The profile patch edited by this service. */
@@ -59,28 +128,28 @@ export class ConfigEditor extends Service {
    * the profile patch lists directly; `remove()` accepts only such a row.
    */
   configuration(): Array<{ entry: Entry; inherited: Record<string, unknown>; override: Record<string, unknown>; inserted: boolean }> {
-    const profile = this.ownerContext.profileContext
-    const loaded = loadProfileDirectory('dsh', profile.dir, profile.installAnchor)
+    const snapshot = this.cachedSnapshot()
     const entries = this.entries()
-    // An own config key can replace inherited config even when its value is undefined.
-    const overridden = new Set(loaded.patches.filter(patch => patch.insert === undefined && Object.hasOwn(patch, 'config')).map(patch => patch.id))
-    const inserted = new Set(loaded.patches.flatMap(patch => patch.insert ?? []).map(row => row.id))
-    const composed = new Map<string, EntryOptions>()
-    if (entries.some(entry => !overridden.has(entry.options.id))) {
-      for (const row of flatten(composeEntries([...loaded.layers.map(layer => layer.patches), loaded.patches]))) {
-        if (!composed.has(row.id)) composed.set(row.id, row)
+    return entries.map((entry) => {
+      const id = entry.options.id
+      let inheritedValue: Record<string, unknown>
+      if (snapshot.overridden.has(id)) {
+        let cachedInherited = snapshot.inheritedById.get(id)
+        if (cachedInherited === undefined) {
+          cachedInherited = this.inherited(entry, snapshot.loaded)
+          snapshot.inheritedById.set(id, cachedInherited)
+        }
+        inheritedValue = structuredClone(cachedInherited)
+      } else {
+        inheritedValue = structuredClone((snapshot.composed.get(id)?.config ?? {}) as Record<string, unknown>)
       }
-    }
-    return entries.map(entry => ({
-      entry,
-      inherited: overridden.has(entry.options.id)
-        ? this.inherited(entry, loaded)
-        : structuredClone((composed.get(entry.options.id)?.config ?? {}) as Record<string, unknown>),
-      override: structuredClone((loaded.patches.findLast(
-        row => row.id === entry.options.id && row.config !== undefined,
-      )?.config ?? {}) as Record<string, unknown>),
-      inserted: inserted.has(entry.options.id),
-    }))
+      return {
+        entry,
+        inherited: inheritedValue,
+        override: structuredClone(snapshot.overridesById.get(id) ?? {}),
+        inserted: snapshot.inserted.has(id),
+      }
+    })
   }
 
   private inherited(entry: Entry, loaded: ReturnType<typeof loadProfileDirectory>): Record<string, unknown> {
@@ -228,6 +297,7 @@ export class ConfigEditor extends Service {
 
   /** Apply a complete patch list to the running Loader tree; a row in `requiredIds` that is switched on must be active afterwards. */
   private async reconcile(patches: PatchOptions[], requiredIds: readonly string[] = []): Promise<void> {
+    this.snapshotCache = undefined
     await reconcileProfilePatches(this.ownerContext[Context.root], patches, 'dsh', requiredIds)
   }
 

@@ -37,9 +37,10 @@
   - [gradient-shadow-text.css](packages/client/ui-theme/src/styles/gradient-shadow-text.css) 与 [design-platform.css](packages/client/ui-theme/src/styles/design-platform.css)：在 `@media (pointer: coarse)` 下使用 `html body` 与 `html body[data-ds-dark-theme]` 降级菜单 `backdrop-filter`、`--dsw-corner-shape` 与菜单背景填充，同时满足主题样式门禁测试。
   - [ChatView.module.css](packages/client/ui-chat/src/client/chat/ChatView.module.css)：在粗指针设备上为非尾部历史 `.flowItem` 启用 `content-visibility: auto; contain-intrinsic-size: auto 96px` 并关闭折叠 `margin-top` 过渡。
 
-### 4. 新建会话后端路径
+### 4. 新建会话后端路径与配置读取缓存
 
 - **跳过冗余工作区绑定**：在 [commands.ts](packages/api/session-controller/src/commands.ts) 中，当请求的 `sessionId` 已归属目标工作区的 `sessionIds` 时跳过重复 `workspace.attachSession(sessionId)` 调用，减少新建或复用会话时的多余 RPC 与状态广播。
+- **缓存 `ConfigEditor.configuration()` 配置快照**：在 [config-editor/src/index.ts](packages/boot/config-editor/src/index.ts) 中按 `cordis.patch.yml` / `package.json` / `cordis.yml` / `compatibility.json` 的 `(mtimeMs, size)` 签名缓存 `loadProfileDirectory`、合成结果与按条目惰性计算的 `inheritedById`，并在 `reconcile()` 时主动失效；仍对返回的 `inherited` / `override` 做 `structuredClone` 隔离，消除插件或设置面调用 `configuration()` 时反复同步扫描全部 bundle 层并多次重算 `composeEntries` 造成的主线程阻塞。
 
 ## 插件兼容性约束
 
@@ -49,10 +50,11 @@
 - 保留 `ctx.layout.panelInfo`、`ctx.layout.selectPanel`、`ctx.uiWorkspace.startSession` 与 `ctx.uiWorkspace.openSession` 既有语义。
 - 未修改任何持久化格式、Wire 协议字段或现有测试文件。
 
-## 涉及文件清单（23 个）
+## 涉及文件清单（24 个）
 
 | 模块 | 文件 |
 |---|---|
+| 启动配置编辑 | [packages/boot/config-editor/src/index.ts](packages/boot/config-editor/src/index.ts) |
 | 会话控制器 | [packages/api/session-controller/src/commands.ts](packages/api/session-controller/src/commands.ts) |
 | 布局与抽屉 | [packages/client/ui-layout/src/client/AppFrame.tsx](packages/client/ui-layout/src/client/AppFrame.tsx), [AppFrame.module.css](packages/client/ui-layout/src/client/AppFrame.module.css), [service.ts](packages/client/ui-layout/src/client/service.ts), [index.ts](packages/client/ui-layout/src/client/index.ts) |
 | 侧边栏 | [packages/client/ui-sidebar/src/client/SidebarRoot.tsx](packages/client/ui-sidebar/src/client/SidebarRoot.tsx) |
