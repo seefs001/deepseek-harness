@@ -16,7 +16,6 @@ import { ChatSettingsSchema as ChatConfig } from '../../ui-chat/src/chat-setting
 import { DeveloperToolsSettingsSchema as SettingsConfig } from '../../ui-settings/src/developer-tools-settings.ts'
 import type { DesktopOnboardingInjected } from '../src/client/DesktopOnboardingEntry.tsx'
 import type { AccountSectionInjected } from '../src/client/AccountSection.tsx'
-import { CONTACT_CONFIG_GLOBAL } from '../src/contact-config.ts'
 import { AccountPlatformHost } from '../src/client/AccountPlatformHost.tsx'
 import type { AccountPlatformHostInjected } from '../src/client/AccountPlatformHost.tsx'
 import { AccountQuotaNotice } from '../src/client/AccountQuotaNotice.tsx'
@@ -105,9 +104,7 @@ it('claims account balance notices from the frame-wide quota chain and declines 
   expect(select({ ...notice, code: 'QUOTA' })).toBeNull()
 }, 60_000)
 
-it('shares account actions across seats, publishes dialog ownership, and opens contextual support', async ({ start }) => {
-  vi.stubGlobal(CONTACT_CONFIG_GLOBAL, { contactFormUrl: 'https://example.test/form/?prefill_device_model=old&hide_device_model=1', contactSource: 'harness' })
-  const open = vi.spyOn(window, 'open').mockReturnValue(null)
+it('shares account actions across seats and publishes dialog ownership', async ({ start }) => {
   vi.stubGlobal('dshDesktop', {})
   const c = await start()
   const actions = operations(c)
@@ -125,92 +122,16 @@ it('shares account actions across seats, publishes dialog ownership, and opens c
   off()
   actions.showLogin(false)
   expect(listener).toHaveBeenCalledTimes(2)
-  actions.contactUs()
-  const signedOut = new URL(String(open.mock.calls.at(-1)![0]))
-  expect(signedOut.searchParams.has('prefill_uid')).toBe(false)
-  expect(signedOut.searchParams.get('hide_uid')).toBe('1')
   c.mock.remote.account.getProfile.mockResolvedValue(ok(profile))
   c.mock.streams.push('account/watch', { type: 'snapshot', state: stored })
   await vi.waitFor(() => { expect(actions.hooks.account.getSnapshot().details?.profile).toEqual(profile) })
   const entry = c.ctx.slots.entries('settings.section').find(entry => entry.options.id === 'account')!
   expect(entry.inject!()).toBe(actions)
   expect(resolveSlotLabel(entry.options.label)).toBe('Account')
-  actions.contactUs()
-  const support = new URL(String(open.mock.calls.at(-1)![0]))
-  expect(support.searchParams.get('prefill_uid')).toBe('account-user')
-  expect(support.searchParams.get('hide_uid')).toBe('1')
-  expect(support.searchParams.get('hide_harness_version')).toBe('1')
-  expect(support.searchParams.get('prefill_harness_version')).toBe('0.0.0-test')
-  expect(support.searchParams.get('hide_device_info')).toBe('1')
-  expect(support.searchParams.get('prefill_device_info')).toBe(`${navigator.userAgent}; screen_resolution=3024x1964`)
-  expect(support.searchParams.has('prefill_device_model')).toBe(false)
-  expect(support.searchParams.has('hide_device_model')).toBe(false)
-  for (const field of ['os_version', 'device_brand', 'app_locale', 'screen_resolution']) {
-    expect(support.searchParams.has(`prefill_${field}`)).toBe(false)
-    expect(support.searchParams.has(`hide_${field}`)).toBe(false)
-  }
-  expect(support.searchParams.has('prefill_app_version')).toBe(false)
   c.mock.streams.push('account/watch', { type: 'snapshot', state: view })
   await vi.waitFor(() => { expect(actions.hooks.account.getSnapshot().view).toEqual(view) })
-  actions.contactUs()
-  const signedOutAgain = new URL(String(open.mock.calls.at(-1)![0]))
-  expect(signedOutAgain.searchParams.has('prefill_uid')).toBe(false)
-  expect(signedOutAgain.searchParams.get('hide_uid')).toBe('1')
   await c.unload(SELF)
   expect(c.ctx.slots.entries('settings.launcher')).toHaveLength(0)
-}, 60_000)
-
-it('prefills the native device description from the Desktop bridge on every click', async ({ start }) => {
-  const open = vi.spyOn(window, 'open').mockReturnValue(null)
-  const deviceInfo = vi.fn(async () => 'platform=darwin; os=15.0; app_arch=arm64; cpu=Apple M3; memory_gib=16.0')
-  vi.stubGlobal('dshDesktop', { deviceInfo })
-  const c = await start()
-  const actions = operations(c)
-  actions.contactUs()
-  await vi.waitFor(() => { expect(open).toHaveBeenCalledOnce() })
-  const first = new URL(String(open.mock.calls.at(-1)![0]))
-  expect(first.searchParams.get('prefill_device_info'))
-    .toBe('platform=darwin; os=15.0; app_arch=arm64; cpu=Apple M3; memory_gib=16.0; screen_resolution=3024x1964')
-  expect(first.searchParams.get('hide_device_info')).toBe('1')
-  deviceInfo.mockResolvedValue('platform=win32; os=10.0; app_arch=x64; memory_gib=32.0')
-  vi.stubGlobal('screen', { width: 1920, height: 1080 })
-  vi.stubGlobal('devicePixelRatio', 1)
-  actions.contactUs()
-  await vi.waitFor(() => { expect(open).toHaveBeenCalledTimes(2) })
-  expect(new URL(String(open.mock.calls.at(-1)![0])).searchParams.get('prefill_device_info'))
-    .toBe('platform=win32; os=10.0; app_arch=x64; memory_gib=32.0; screen_resolution=1920x1080')
-  expect(deviceInfo).toHaveBeenCalledTimes(2)
-}, 60_000)
-
-it('opens the questionnaire with screen resolution when the native read fails', async ({ start }) => {
-  const open = vi.spyOn(window, 'open').mockReturnValue(null)
-  const deviceInfo = vi.fn(async (): Promise<string> => { throw new Error('platform ipc unavailable') })
-  vi.stubGlobal('dshDesktop', { deviceInfo })
-  const c = await start()
-  operations(c).contactUs()
-  await vi.waitFor(() => { expect(open).toHaveBeenCalledOnce() })
-  const url = new URL(String(open.mock.calls.at(-1)![0]))
-  expect(url.searchParams.get('prefill_device_info')).toBe('screen_resolution=3024x1964')
-  expect(url.searchParams.get('hide_device_info')).toBe('1')
-  expect(url.searchParams.has('prefill_app_locale')).toBe(false)
-  expect(deviceInfo).toHaveBeenCalledOnce()
-}, 60_000)
-
-it('reports the account sampled by the click when a native read outlasts a sign-out', async ({ start }) => {
-  const open = vi.spyOn(window, 'open').mockReturnValue(null)
-  const device = Promise.withResolvers<string>()
-  vi.stubGlobal('dshDesktop', { deviceInfo: vi.fn(() => device.promise) })
-  const c = await start()
-  const actions = operations(c)
-  c.mock.remote.account.getProfile.mockResolvedValue(ok(profile))
-  c.mock.streams.push('account/watch', { type: 'snapshot', state: stored })
-  await vi.waitFor(() => { expect(actions.hooks.account.getSnapshot().details?.profile).toEqual(profile) })
-  actions.contactUs()
-  c.mock.streams.push('account/watch', { type: 'snapshot', state: view })
-  await vi.waitFor(() => { expect(actions.hooks.account.getSnapshot().view).toEqual(view) })
-  device.resolve('platform=darwin; os=15.0; app_arch=arm64; memory_gib=16.0')
-  await vi.waitFor(() => { expect(open).toHaveBeenCalledOnce() })
-  expect(new URL(String(open.mock.calls.at(-1)![0])).searchParams.get('prefill_uid')).toBe('account-user')
 }, 60_000)
 
 it('publishes one avatar load and retries it through the shared Settings refresh action', async ({ start }) => {
@@ -407,57 +328,44 @@ it('re-reads the account when the shared host returns from top-up, and not from 
   const host = injectedOf(platformHostEntry(c)!) as AccountPlatformHostInjected
   c.mock.remote.account.getProfile.mockResolvedValue(ok(profile))
   c.mock.remote.account.getBalance.mockResolvedValue(ok(null))
-  c.mock.remote.account.getNotifications.mockResolvedValue(ok({ nextPollAfterSeconds: 300, notifications: [] }))
   c.mock.streams.push('account/watch', { type: 'snapshot', state: stored })
   await vi.waitFor(() => { expect(actions.hooks.account.getSnapshot().view).toEqual(stored) })
-  // The account becoming active already ran one shared refresh; measure only the
-  // reads each return triggers from here.
-  await vi.waitFor(() => { expect(c.mock.remote.account.getNotifications).toHaveBeenCalled() })
+  await vi.waitFor(() => { expect(c.mock.remote.account.getProfile).toHaveBeenCalled() })
   await c.flush()
-  c.mock.remote.account.getNotifications.mockClear()
   c.mock.remote.account.getProfile.mockClear()
 
   // Usage changes nothing the account owns, so returning from it reads nothing.
   actions.openPlatformPage!('usage', vi.fn())
   host.closePage()
   await c.flush()
-  expect(mock.remote.account.getNotifications).not.toHaveBeenCalled()
+  expect(mock.remote.account.getProfile).not.toHaveBeenCalled()
 
   // Closing with no page showing is not a return, so it reads nothing either.
   host.closePage()
   await c.flush()
-  expect(mock.remote.account.getNotifications).not.toHaveBeenCalled()
+  expect(mock.remote.account.getProfile).not.toHaveBeenCalled()
 
-  // Top up may have changed what the account holds, so its return runs the one
-  // shared refresh: the wallet reads and the unnotified-bonus read.
+  // Top up may have changed what the account holds, so its return runs the shared refresh.
   actions.openPlatformPage!('top-up', vi.fn())
   host.closePage()
-  await vi.waitFor(() => { expect(mock.remote.account.getNotifications).toHaveBeenCalledOnce() })
-  expect(mock.remote.account.getProfile).toHaveBeenCalledOnce()
+  await vi.waitFor(() => { expect(mock.remote.account.getProfile).toHaveBeenCalledOnce() })
 }, 60_000)
 
-it('re-reads profile and balance but no bonus for the onboarding recharge return, and nothing on supersede or release', async ({ start }) => {
+it('re-reads profile and balance for the onboarding recharge return, and nothing on supersede or release', async ({ start }) => {
   vi.stubGlobal('dshDesktop', {})
   const c = await start()
   vi.stubGlobal('dshPlatform', { open: vi.fn(), setBounds: vi.fn(), close: vi.fn() })
   await c.reload(SELF)
   const actions = operations(c)
-  const track = vi.fn()
-  c.ctx.provide('productAnalytics', { track } as never)
-  expect(actions).not.toHaveProperty('track')
   const onboarding = injectedOf(c.ctx.slots.entries('shell.overlay')
     .find(entry => entry.options.id === 'desktop-onboarding')!) as DesktopOnboardingInjected
-  onboarding.track?.('onboarding_page_view', { page_name: 'onboarding_recharge' })
-  expect(track).toHaveBeenCalledWith('onboarding_page_view', { page_name: 'onboarding_recharge' })
   const host = injectedOf(platformHostEntry(c)!) as AccountPlatformHostInjected
   c.mock.remote.account.getProfile.mockResolvedValue(ok(profile))
   c.mock.remote.account.getBalance.mockResolvedValue(ok(null))
-  c.mock.remote.account.getNotifications.mockResolvedValue(ok({ nextPollAfterSeconds: 300, notifications: [] }))
   c.mock.streams.push('account/watch', { type: 'snapshot', state: stored })
   await vi.waitFor(() => { expect(actions.hooks.account.getSnapshot().view).toEqual(stored) })
-  await vi.waitFor(() => { expect(c.mock.remote.account.getNotifications).toHaveBeenCalled() })
+  await vi.waitFor(() => { expect(c.mock.remote.account.getProfile).toHaveBeenCalled() })
   await c.flush()
-  const bonusesBefore = c.mock.remote.account.getNotifications.mock.calls.length
   // The account becoming active already ran the shared refresh; measure only the
   // reads each later event triggers.
   c.mock.remote.account.getProfile.mockClear()
@@ -475,14 +383,10 @@ it('re-reads profile and balance but no bonus for the onboarding recharge return
   await c.flush()
   expect(c.mock.remote.account.getProfile).not.toHaveBeenCalled()
 
-  // The onboarding return re-reads profile and balance, and never the bonus: an
-  // unseen award must not be acknowledged behind the onboarding surface.
   onboarding.openPlatformPage!('top-up', () => {})
   host.closePage()
   await vi.waitFor(() => { expect(c.mock.remote.account.getProfile).toHaveBeenCalledOnce() })
   await vi.waitFor(() => { expect(c.mock.remote.account.getBalance).toHaveBeenCalledOnce() })
-  await c.flush()
-  expect(c.mock.remote.account.getNotifications.mock.calls.length).toBe(bonusesBefore)
 }, 60_000)
 
 it('waits for an in-flight pre-return read before the post-top-up read', async ({ start }) => {
@@ -494,18 +398,15 @@ it('waits for an in-flight pre-return read before the post-top-up read', async (
   const host = injectedOf(platformHostEntry(c)!) as AccountPlatformHostInjected
   c.mock.streams.push('account/watch', { type: 'snapshot', state: stored })
   await vi.waitFor(() => { expect(actions.hooks.account.getSnapshot().view).toEqual(stored) })
-  await vi.waitFor(() => { expect(c.mock.remote.account.getNotifications).toHaveBeenCalled() })
+  await vi.waitFor(() => { expect(c.mock.remote.account.getProfile).toHaveBeenCalled() })
   await c.flush()
   c.mock.remote.account.getProfile.mockClear()
   c.mock.remote.account.getBalance.mockClear()
-  c.mock.remote.account.getNotifications.mockClear()
   const pending = Promise.withResolvers<Awaited<ReturnType<typeof ok<AccountDetails['balance'] | null>>>>()
   c.mock.remote.account.getBalance.mockReturnValueOnce(pending.promise)
   try {
     c.mock.streams.push('account/watch', { type: 'snapshot', state: stored })
     await vi.waitFor(() => { expect(c.mock.remote.account.getProfile).toHaveBeenCalledOnce() })
-    // The baseline includes the frame's own notice read, which is not the return read.
-    const bonusesBeforeReturn = c.mock.remote.account.getNotifications.mock.calls.length
 
     actions.openPlatformPage!('top-up', vi.fn())
     host.closePage()
@@ -517,7 +418,6 @@ it('waits for an in-flight pre-return read before the post-top-up read', async (
     pending.resolve(ok(null))
     await vi.waitFor(() => { expect(c.mock.remote.account.getProfile).toHaveBeenCalledTimes(2) })
     await vi.waitFor(() => { expect(c.mock.remote.account.getBalance).toHaveBeenCalledTimes(2) })
-    await vi.waitFor(() => { expect(c.mock.remote.account.getNotifications.mock.calls.length).toBeGreaterThan(bonusesBeforeReturn) })
   } finally {
     // A failed assertion above must not strand the read the host is awaiting.
     pending.resolve(ok(null))
@@ -558,16 +458,16 @@ it('samples the build version, language, and UTC offset for every account call',
   const c = await start()
   const actions = operations(c)
   const offset = vi.spyOn(Date.prototype, 'getTimezoneOffset').mockReturnValue(480)
-  c.mock.remote.account.getNotifications.mockResolvedValue(ok(null))
+  c.mock.remote.account.getProfile.mockResolvedValue(ok(profile))
   c.mock.streams.push('account/watch', { type: 'snapshot', state: stored })
-  await vi.waitFor(() => { expect(c.mock.remote.account.getNotifications).toHaveBeenCalledTimes(1) })
-  expect(c.mock.remote.account.getNotifications).toHaveBeenLastCalledWith({
+  await vi.waitFor(() => { expect(c.mock.remote.account.getProfile).toHaveBeenCalledTimes(1) })
+  expect(c.mock.remote.account.getProfile).toHaveBeenLastCalledWith({
     version: '0.0.0-test', locale: 'en', timezoneOffsetSeconds: -28_800,
   })
   // The next call reads the zone again instead of reusing the first sample.
   offset.mockReturnValue(-300)
   await actions.refreshAccount()
-  expect(c.mock.remote.account.getNotifications).toHaveBeenLastCalledWith({
+  expect(c.mock.remote.account.getProfile).toHaveBeenLastCalledWith({
     version: '0.0.0-test', locale: 'en', timezoneOffsetSeconds: 18_000,
   })
 }, 60_000)

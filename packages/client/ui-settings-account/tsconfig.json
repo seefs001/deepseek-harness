@@ -45,9 +45,6 @@
       "path": "../ui-settings-models"
     },
     {
-      "path": "../../host/webserver"
-    },
-    {
       "path": "../../../vendor/schemastery"
     },
     {
@@ -58,9 +55,6 @@
     },
     {
       "path": "../../settings/settings"
-    },
-    {
-      "path": "../product-analytics/tsconfig.client.json"
     }
   ]
 }

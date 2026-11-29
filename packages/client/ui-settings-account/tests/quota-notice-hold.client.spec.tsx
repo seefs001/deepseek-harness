@@ -64,7 +64,7 @@ function sectionOperations(account: AccountSnapshot, pages: PlatformPages): Acco
     avatarFailed: () => {},
 
     hasRunningAccountTasks: async () => false,
-    contactUs: () => {}, showLogin: () => {}, setOnboarding: () => {},
+    showLogin: () => {}, setOnboarding: () => {},
     start: async () => {}, cancel: async () => {}, signOut: async () => {},
   }
 }

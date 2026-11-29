@@ -1,6 +1,6 @@
 /** Validated platform HTTP messages and restricted browser destinations. */
 import { z } from 'zod'
-import type { AccountNotificationEvent, AccountNotificationId, SignInErrorCode } from './types.ts'
+import type { SignInErrorCode } from './types.ts'
 
 /** Request header carrying the account token on every request the token authenticates. */
 export const ACCOUNT_TOKEN_HEADER = 'x-dsh-auth-token'
@@ -24,7 +24,7 @@ export class AccountUnauthorizedError extends PlatformAuthError {
  * @returns normalized origin.
  */
 export function platformOrigin(value: string, allowLoopbackHttp: boolean,
-  field: 'platformOrigin' | 'harnessOrigin'): string {
+  field: 'platformOrigin'): string {
   const url = new URL(value)
   const loopback = ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)
   if (url.username || url.password || url.pathname !== '/' || url.search || url.hash
@@ -115,53 +115,6 @@ export function requestAccount(origin: string, path: '/auth-api/v0/users/current
   token: string,
   signal: AbortSignal, headers: Record<string, string>): Promise<unknown> {
   return platformRequest(`${origin}${path}`, { method: 'GET', headers: accountHeaders(headers, token) }, signal)
-}
-
-/**
- * Read unconsumed account notifications in server order.
- * @param origin - configured account API origin.
- * @param token - stored account grant.
- * @param signal - credential lifetime and request timeout.
- * @param headers - deployment and client identity headers for this origin.
- * @returns successful business payload holding the notification list.
- */
-export function requestNotifications(origin: string, token: string,
-  signal: AbortSignal, headers: Record<string, string>): Promise<unknown> {
-  return platformRequest(`${origin}/api/v0/users/notifications/list`,
-    { method: 'GET', headers: accountHeaders(headers, token) }, signal)
-}
-
-/**
- * Read localized notification content, including a consumed notification.
- * @param origin - configured account API origin.
- * @param token - stored account grant.
- * @param id - notification requested by its owning account.
- * @param signal - credential lifetime and request timeout.
- * @param headers - deployment and client identity headers for this origin.
- * @returns successful business payload containing one notification.
- */
-export function requestNotificationContent(origin: string, token: string, id: AccountNotificationId,
-  signal: AbortSignal, headers: Record<string, string>): Promise<unknown> {
-  return platformRequest(`${origin}/api/v0/users/notifications/content?id=${encodeURIComponent(id)}`,
-    { method: 'GET', headers: accountHeaders(headers, token) }, signal)
-}
-
-/**
- * Report an account notification interaction to the events endpoint.
- * @param origin - configured account API origin.
- * @param token - stored account grant.
- * @param id - notification the user interacted with.
- * @param event - displayed frame, business-action click, or explicit dismissal.
- * @param signal - credential lifetime and request timeout.
- * @param headers - deployment and client identity headers for this origin.
- * @returns successful business payload containing the consumption decision.
- */
-export function requestNotificationEvent(origin: string, token: string, id: AccountNotificationId,
-  event: AccountNotificationEvent, signal: AbortSignal, headers: Record<string, string>): Promise<unknown> {
-  return platformRequest(`${origin}/api/v0/users/notifications/events`, {
-    method: 'POST', headers: { ...accountHeaders(headers, token), 'content-type': 'application/json' },
-    body: JSON.stringify({ notification_id: id, type: event }),
-  }, signal)
 }
 
 // The grant is provider-owned; deployment requestHeaders cannot override it or the client identity.

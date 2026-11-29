@@ -429,7 +429,7 @@ describe('candidates', () => {
       onTestFinished(() => fiber.dispose())
       await warm(proj('s1'))
       const rows = await source.candidates(proj('s1'), req(''))
-      for (const name of ['goal', 'plan', 'feedback'] as const) {
+      for (const name of ['goal', 'plan'] as const) {
         expect(rows.find(row => row.name === name)?.label).toBe(dictionary[`label.${name}`])
         const picked = menuPick(source, name, proj('s1'))
         expect(picked).toHaveProperty('claim.token', `/${dictionary[`token.${name}`]} `)

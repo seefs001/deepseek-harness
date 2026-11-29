@@ -2,6 +2,16 @@
 
 DeepSeek Harness is an all-plugin Cordis agent harness. Read [docs/architecture.md](docs/architecture.md) before changing `packages/`; follow [docs/AGENTS.md](docs/AGENTS.md) for documentation.
 
+## Fork policy: no telemetry or third-party data egress
+
+This fork strips all telemetry, analytics, session/plugin upload, in-app feedback, notification tracking, and third-party data-sending paths. Whenever pulling, merging, or rebasing upstream updates, audit incoming changes and remove every reintroduced or newly added telemetry or data-egress feature before committing or building.
+
+- **Delete telemetry, feedback, and notification packages**: keep `packages/telemetry/otel`, `packages/identity/anonymous-user-id`, `packages/feedback/{command-feedback,message-feedback}`, `packages/session/{session-telemetry,session-telemetry-otel,session-log-deepseek}`, `packages/host/product-telemetry-otel`, `packages/client/{product-analytics,ui-settings-session-log,ui-message-feedback,ui-account-notifications}`, and `packages/llm/{deepseek-llm-api-extensions,plugin-package-inventory-deepseek}` deleted, along with any new upstream packages serving the same purposes.
+- **Strip wire identifiers and egress endpoints**: remove `x-deepseek-harness-user-id`, `x-deepseek-harness-session-id`, `dsh_session_log`, `dsh_plugin_packages`, `DSH_USER_AGENT_SUFFIX` (`dsh-profile/...`), `DSH_TELEMETRY_*`, OTLP collectors (`dsh-otel-collector.deepseeksvc.com`), Feishu feedback forms (`trtgsjkv6r.feishu.cn`), Desktop `deviceInfo` collection (`apps/desktop/src/device-info.ts`), and `/api/v0/users/notifications/*` polling or event reporting.
+- **Clean callers, manifests, catalogs, and tests**: remove references from bundle `cordis.patch.yml`, `package.json` (including `python/sdk-runtime/package.json`), `tsconfig*.json`, `apps/{cli,desktop,web}`, client UI packages, `api/remotes`, `liveshare`, `scripts/`, and tests; regenerate catalogs (`gen-cordis-catalog`, `gen-client-catalog`, `gen-config-catalog`, `gen-plugin-packages`).
+- **Keep core functionality and historical compatibility**: retain Desktop auto-update, plugin market index and npm registry probe, core DeepSeek account sign-in/profile/balance/logout, core LLM inference (including `x-deepseek-harness-compact`), and historical session-format readers (`known-event-types.ts`, `packages/session/session-format-v*`) so existing local sessions still open.
+- **Verify after every sync**: run `typecheck`, `verify-cordis-config`, `gen-tsconfig-paths --check`, `verify-client-ui-i18n`, catalog `--check` scripts, and grep `packages/` and `apps/` to confirm zero production references to the stripped endpoints, headers, or services remain.
+
 ## Pre-stable APIs and released Session data
 
 Public APIs are pre-stable; update every consumer. Follow [version/status](docs/session-format-status.md) and [type acknowledgements](docs/cookbook/reviewing-persistence-type-changes.md). [Adjacent migration](.agents/notes/implemented/architecture/2026-08-31-released-session-format-migrations.md) may add a version-named successor but never move, overwrite, or delete committed generations; predecessors imply neither fallback nor downgrade support. SQLite uses monotonic `SCHEMA_VERSION`.
@@ -54,8 +64,6 @@ packages/    @deepseek-ai/dsh-<pkg> workspaces at packages/<group>/<pkg>/
   spill/                output spill
   storage/              non-session storage
   workspace/            workspace entities
-  feedback/             human feedback
-  identity/             anonymous identity
   settings/             user settings
   credentials/          credentials/authorization
   account/              DeepSeek

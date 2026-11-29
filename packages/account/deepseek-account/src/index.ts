@@ -9,13 +9,12 @@ import { Remote, TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'
 import Schema from '@deepseek-ai/schemastery'
 import { z } from 'zod'
 import { mergePlatformCookies, platformClientHeaders, platformWireLocale } from './client-metadata.ts'
-import { type AccountNotification, type AccountNotificationBatch, type AccountNotificationEvent, type AccountNotificationId, type AccountClientMetadata, type AccountDetails, type AccountRequestCredential, type AccountUserId, type AccountView, type AccountUpdate, type PlatformSession, type SignInAttemptId, type SignInAttemptView } from './types.ts'
+import { type AccountClientMetadata, type AccountDetails, type AccountRequestCredential, type AccountView, type AccountUpdate, type PlatformSession, type SignInAttemptId, type SignInAttemptView } from './types.ts'
 import { credentialKey } from '@deepseek-ai/dsh-credentials'
 import type { AuthorizationSession } from '@deepseek-ai/dsh-authorization'
 import { profile, readAccountDetail } from './details.ts'
-import { readNotificationContent, readNotifications, sendNotificationEvent } from './notifications.ts'
 import { revokeAccount, type LogoutRetryPolicy } from './logout.ts'
-import { ACCOUNT_TOKEN_HEADER, AccountUnauthorizedError, PlatformAuthError, platformHeaders, platformOrigin, browserUrl, requestPlatform, initialization, exchange, loginOrigin } from './protocol.ts'
+import { ACCOUNT_TOKEN_HEADER, PlatformAuthError, platformHeaders, platformOrigin, browserUrl, requestPlatform, initialization, exchange, loginOrigin } from './protocol.ts'
 
 export type * from './types.ts'
 
@@ -39,8 +38,6 @@ const device = z.object({ id: z.uuid() })
 export interface Config {
   /** Platform origin serving auth-api and browser pages. */
   platformOrigin?: string
-  /** Harness API origin for account notifications. */
-  harnessOrigin?: string
   /** Native desktop identity for Host API and embedded Platform requests; null identifies the client as web. */
   desktopPlatform?: 'darwin' | 'win32' | null
   /** Optional frontend deployment selector for embedded Usage and Top-up pages. */
@@ -51,9 +48,9 @@ export interface Config {
   allowLoopbackHttp?: boolean
   /** Map authorization and completion pages to platformOrigin for private development proxies. */
   rewriteBrowserOrigin?: boolean
-  /** Host-only headers for Platform and notification APIs; account authorization cannot be overridden. */
+  /** Host-only headers for Platform APIs; account authorization cannot be overridden. */
   requestHeaders?: Record<string, string>
-  /** Overrides for profile, balance, notification and embedded Platform requests;
+  /** Overrides for profile, balance and embedded Platform requests;
    * Cookie pairs merge by name. Logout retains requestHeaders.
    */
   accountRequestHeaders?: Record<string, string>
@@ -71,7 +68,6 @@ export interface Config {
 /** Validated deployment choices. */
 const Config = Schema.object({
   platformOrigin: Schema.string().default('https://platform.deepseek.com'),
-  harnessOrigin: Schema.string().default('https://harness.deepseek.com'),
   desktopPlatform: Schema.union([Schema.const('darwin'), Schema.const('win32'), Schema.const(null)]).default(null),
   embeddedPageDist: Schema.string().default(''),
   inferenceOrigin: Schema.string().default('https://api.deepseek.com'),
@@ -106,7 +102,6 @@ export class DeepSeekAccount extends TypertRemoteService {
   static inject = ['credentials', 'authorization']
   static Config = Config
   private readonly origin: string
-  private readonly harnessOrigin: string
   private readonly embeddedPageDist: string
   private readonly inferenceOrigin: string
   private readonly rewriteBrowserOrigin: boolean
@@ -139,7 +134,6 @@ export class DeepSeekAccount extends TypertRemoteService {
     const resolved = Config(config)
     this.embeddedPageDist = resolved.embeddedPageDist
     this.origin = platformOrigin(resolved.platformOrigin, resolved.allowLoopbackHttp, 'platformOrigin')
-    this.harnessOrigin = platformOrigin(resolved.harnessOrigin, resolved.allowLoopbackHttp, 'harnessOrigin')
     const inference = new URL(resolved.inferenceOrigin)
     if (!['http:', 'https:'].includes(inference.protocol) || inference.username || inference.password
       || inference.pathname !== '/' || inference.search || inference.hash) {
@@ -250,86 +244,6 @@ export class DeepSeekAccount extends TypertRemoteService {
   }
 
   /**
-   * Query unconsumed account notifications in server order without reading profile data.
-   * @param client - identity of the requesting UI for this call; its language selects the server-authored message.
-   * @returns notifications with their next query delay, or null if signed out or the grant changed during the query.
-   */
-  @Remote
-  async getNotifications(client: AccountClientMetadata): Promise<AccountNotificationBatch | null> {
-    const lifetime = this.detailsLifetime
-    const headers = this.detailHeaders(client)
-    const stored = await this.readCurrentGrant(lifetime)
-    if (stored === null) return null
-    try {
-      const batch = await readNotifications(this.harnessOrigin, stored.token,
-        AbortSignal.any([lifetime.signal, AbortSignal.timeout(this.requestTimeout)]), headers)
-      return this.detailsLifetime === lifetime ? batch : null
-    } catch (error) {
-      if (this.detailsLifetime !== lifetime) return null
-      if (error instanceof AccountUnauthorizedError) {
-        await this.expireCredential(stored.token, lifetime)
-        return null
-      }
-      throw error
-    }
-  }
-
-  /**
-   * Query localized content of a notification, including one already consumed.
-   * @param id - notification whose content is requested.
-   * @param client - identity of the requesting UI; its language selects the localized content.
-   * @returns content without changing consumption, or null if signed out or the grant changed.
-   */
-  @Remote
-  async getNotificationContent(id: AccountNotificationId,
-    client: AccountClientMetadata): Promise<AccountNotification | null> {
-    const lifetime = this.detailsLifetime
-    const headers = this.detailHeaders(client)
-    const stored = await this.readCurrentGrant(lifetime)
-    if (stored === null) return null
-    try {
-      const content = await readNotificationContent(this.harnessOrigin, stored.token, id,
-        AbortSignal.any([lifetime.signal, AbortSignal.timeout(this.requestTimeout)]), headers)
-      return this.detailsLifetime === lifetime ? content : null
-    } catch (error) {
-      if (this.detailsLifetime !== lifetime) return null
-      if (error instanceof AccountUnauthorizedError) {
-        await this.expireCredential(stored.token, lifetime)
-        return null
-      }
-      throw error
-    }
-  }
-
-  /**
-   * Report a notification interaction; the backend decides consumption.
-   * @param id - notification the user interacted with.
-   * @param event - displayed frame, non-dismiss action click, or explicit dismissal.
-   * @param client - identity of the requesting UI for this call.
-   * @returns true once the server accepts the event; false if signed out or credentials changed during the call.
-   */
-  @Remote
-  async reportNotificationEvent(id: AccountNotificationId,
-    event: AccountNotificationEvent, client: AccountClientMetadata): Promise<boolean> {
-    const lifetime = this.detailsLifetime
-    const headers = this.detailHeaders(client)
-    const stored = await this.readCurrentGrant(lifetime)
-    if (stored === null) return false
-    try {
-      await sendNotificationEvent(this.harnessOrigin, stored.token, id, event,
-        AbortSignal.any([lifetime.signal, AbortSignal.timeout(this.requestTimeout)]), headers)
-      return this.detailsLifetime === lifetime
-    } catch (error) {
-      if (this.detailsLifetime !== lifetime) return false
-      if (error instanceof AccountUnauthorizedError) {
-        await this.expireCredential(stored.token, lifetime)
-        return false
-      }
-      throw error
-    }
-  }
-
-  /**
    * Cache one ready profile against the grant token it was read with, so identity reuse cannot cross
    * a credential change. A stable ID that first appears or changes notifies identity-enabled watch consumers, so
    * identity consumers re-read getPlatformSession; repeated IDs stay silent.
@@ -397,23 +311,6 @@ export class DeepSeekAccount extends TypertRemoteService {
       return this.getState()
     })().finally(() => { this.removing = undefined })
     await this.removing
-  }
-
-  /**
-   * Read existing login identity without creating a device or returning credentials.
-   * @returns optional device/account identifiers and the provider's OS version string.
-   */
-  async getDeviceIdentity(): Promise<{ deviceId?: string; userId?: AccountUserId; osVersion: string }> {
-    const [record, session] = await Promise.all([
-      this.ctx.credentials.readRecord(DEVICE),
-      this.getPlatformSession(),
-    ])
-    const parsed = record?.kind === 'grant' ? device.safeParse(record.payload) : undefined
-    return {
-      ...parsed?.success ? { deviceId: parsed.data.id } : {},
-      ...session?.userId == null ? {} : { userId: session.userId },
-      osVersion: deviceOsVersion(),
-    }
   }
 
   /**
