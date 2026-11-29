@@ -18,7 +18,7 @@
  * scrollbar indirection away while it is elsewhere, so a list the user is not
  * pointing at carries no bar.
  */
-import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { PointerEvent as ReactPointerEvent } from 'react'
 import clsx from 'clsx'
 import {
@@ -231,8 +231,34 @@ export function SidebarRoot({
   // fires no `pointerleave` here while their moves still bubble to it. The
   // element's own leave stays as the one signal geometry cannot give: a
   // pointer that leaves the window emits no further moves.
+  const expandStateRef = useRef({ collapsed, toggleSidebar })
+  expandStateRef.current = { collapsed, toggleSidebar }
+  const expandSidebar = useCallback(() => {
+    if (expandStateRef.current.collapsed) expandStateRef.current.toggleSidebar()
+  }, [])
+  const workspacesRegion = useMemo(() => renderSlot('sidebar.workspaces', {
+    wide,
+    expandSidebar,
+  }, { hookContext: sectionHookContext }), [renderSlot, wide, expandSidebar, sectionHookContext])
+  const footerActions = useMemo(() => renderSlot('sidebar.footer.action', { wide }), [renderSlot, wide])
+  const settingsRegion = useMemo(() => renderSlot('sidebar.settings', { wide }), [renderSlot, wide])
+
+  const columnRectRef = useRef<DOMRect | null>(null)
+  useEffect(() => {
+    columnRectRef.current = null
+  }, [width, collapsed, drawer])
+  useEffect(() => {
+    const invalidate = (): void => { columnRectRef.current = null }
+    window.addEventListener('resize', invalidate, { passive: true })
+    return () => { window.removeEventListener('resize', invalidate) }
+  }, [])
+
   const trackPointer = (event: ReactPointerEvent<HTMLDivElement>): void => {
-    const rect = event.currentTarget.getBoundingClientRect()
+    if (event.pointerType === 'touch') return
+    if (event.type === 'pointerenter' || columnRectRef.current === null) {
+      columnRectRef.current = event.currentTarget.getBoundingClientRect()
+    }
+    const rect = columnRectRef.current
     setPointerInside(event.clientX >= rect.left && event.clientX < rect.right
       && event.clientY >= rect.top && event.clientY < rect.bottom)
   }
@@ -293,7 +319,10 @@ export function SidebarRoot({
       data-sidebar-animating={animating || undefined}
       onPointerEnter={trackPointer}
       onPointerMove={trackPointer}
-      onPointerLeave={() => { setPointerInside(false) }}
+      onPointerLeave={() => {
+        columnRectRef.current = null
+        setPointerInside(false)
+      }}
     >
       {/* macOS hiddenInset titlebar: the strip shares the row with the
           traffic lights and keeps the toggle at the sidebar's top-right. */}
@@ -422,10 +451,7 @@ export function SidebarRoot({
             </nav>
           )}
           <div className={css.regionArea}>
-            {renderSlot('sidebar.workspaces', {
-              wide,
-              expandSidebar: () => { if (collapsed) toggleSidebar() },
-            }, { hookContext: sectionHookContext })}
+            {workspacesRegion}
           </div>
         </div>
         <span className={css.scrollFade} aria-hidden="true" />
@@ -438,10 +464,10 @@ export function SidebarRoot({
       {/* Footer actions stack above Settings in both sidebar widths. */}
       <div className={css.footArea}>
         <div className={css.footerActions}>
-          {renderSlot('sidebar.footer.action', { wide })}
+          {footerActions}
         </div>
         <div className={css.settingsArea}>
-          {renderSlot('sidebar.settings', { wide })}
+          {settingsRegion}
         </div>
       </div>
     </div>

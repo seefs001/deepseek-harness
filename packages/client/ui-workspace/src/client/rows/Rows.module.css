@@ -481,6 +481,13 @@
   color: var(--dsw-alias-label-caption);
 }
 
+:global([data-sidebar-drawer]) .projectRow,
+:global([data-sidebar-drawer]) .sessionRow {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 32px;
+  touch-action: manipulation;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .arrow {
     animation: none;

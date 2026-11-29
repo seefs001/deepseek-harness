@@ -11,9 +11,14 @@
  * @returns Disconnect the layout observers and font listener.
  */
 export function observeControlRow(row: HTMLElement): () => void {
+  let frame: number | undefined
   const measure = (): void => {
+    if (frame !== undefined) {
+      cancelAnimationFrame(frame)
+      frame = undefined
+    }
     // Always measure expanded demand, including text changed while collapsed.
-    row.removeAttribute('data-model-compact')
+    if (row.hasAttribute('data-model-compact')) row.removeAttribute('data-model-compact')
     const style = getComputedStyle(row)
     const available = row.getBoundingClientRect().width
       - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight)
@@ -21,9 +26,8 @@ export function observeControlRow(row: HTMLElement): () => void {
       .filter(width => width > 0)
     const needed = widths.reduce((sum, width) => sum + width, 0)
       + Math.max(0, widths.length - 1) * parseFloat(style.columnGap)
-    row.toggleAttribute('data-model-compact', needed > available)
+    if (needed > available) row.setAttribute('data-model-compact', '')
   }
-  let frame: number | undefined
   const resize = new ResizeObserver(() => {
     frame ??= requestAnimationFrame(() => {
       frame = undefined

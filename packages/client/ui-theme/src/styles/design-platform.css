@@ -515,3 +515,16 @@ html[data-platform='darwin'] body[data-ds-dark-theme] {
   --dsw-specific-sidebar-wash-bottom: rgb(143 137 184 / 0.07);
   --dsw-specific-sidebar-wash-top: rgb(122 155 240 / 0.08);
 }
+
+@media (pointer: coarse) {
+  html body {
+    --dsw-corner-shape: round;
+    --dsw-menu-surface-fill: var(--dsw-alias-bg-layer-2);
+    --dsw-specific-menu: var(--dsw-menu-surface-fill);
+  }
+
+  html body[data-ds-dark-theme] {
+    --dsw-menu-surface-fill: var(--dsw-alias-bg-layer-2);
+    --dsw-specific-menu: var(--dsw-menu-surface-fill);
+  }
+}

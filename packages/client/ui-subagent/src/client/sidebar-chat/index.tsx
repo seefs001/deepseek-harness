@@ -233,6 +233,8 @@ export function FixedChatConversationView(props: ConversationViewsProps) {
   return <>{props.renderSlot('conversation.session', { view: 'chat' })}</>
 }
 
+const EMBEDDED_CONTENT_SLOTS = { views: FixedChatConversationView }
+
 /** Props supplied to the child-Session Conversation host. */
 export type ConversationSlotPanelProps = PropsRuntime<'sidebar.chat.conversation'> & PropsRenderFactories
 
@@ -240,18 +242,17 @@ export type ConversationSlotPanelProps = PropsRuntime<'sidebar.chat.conversation
 export function ConversationSlotPanel({
   sessionId, useSession, useConversation, useSessions, renderFactorySlot, openWorkspace,
 }: ConversationSlotPanelProps) {
-  const session = useSession(value => value)
-  const conversation = useConversation(value => value)
-  const active = conversation.activeTargets.size > 0
-    || (!session.blank && !session.awaitingFirstTurn)
-    || session.running
-  const shellPhase = active ? 'active' : session.promptAttempted ? 'engaging' : 'blank'
+  const hasActiveTargets = useConversation(value => value.activeTargets.size > 0)
+  const openState = useSession(value => value.openState)
+  const sessionPhase = useSession(value =>
+    (!value.blank && !value.awaitingFirstTurn) || value.running ? 'active' : value.promptAttempted ? 'engaging' : 'blank')
+  const shellPhase = hasActiveTargets ? 'active' : sessionPhase
   const summaryBlank = useSessions(state => state.byId[sessionId]?.blank)
-  const settling = (shellPhase === 'blank' && session.openState === 'loading' && summaryBlank !== true)
-  const hero = shellPhase === 'blank' && (session.openState === 'open' || summaryBlank === true)
+  const settling = (shellPhase === 'blank' && openState === 'loading' && summaryBlank !== true)
+  const hero = shellPhase === 'blank' && (openState === 'open' || summaryBlank === true)
   const phase = settling ? 'settling' : hero ? 'hero' : 'active'
   return renderFactorySlot('conversation.content', { variant: 'embedded', phase, hero, onWorkspaceSelected: openWorkspace }, {
-    slots: { views: FixedChatConversationView },
+    slots: EMBEDDED_CONTENT_SLOTS,
   })
 }
 

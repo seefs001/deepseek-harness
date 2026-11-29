@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import clsx from 'clsx'
 import type { WorkspaceId } from '@deepseek-ai/dsh-workspace/types'
 import { workspaceDisplayTitle } from '@deepseek-ai/dsh-api-workspace-controller/default-workspace'
@@ -29,18 +29,39 @@ export function ConversationContent(props: ConversationContentProps) {
   const Views = useFactorySlot('views', ConversationSessionView)
   const WidthControls = useFactorySlot('widthControls', NoConversationWidthControls)
   const [body, setBody] = useState<HTMLDivElement | null>(null)
-  const pendingInteraction = useSessionStatus(snapshot =>
-    sessionId === undefined ? undefined : snapshot.get(sessionId)?.pendingInteraction)
-  const inputState = useInput(s => s)
-  const cwd = useSessions(s => sessionId === undefined ? undefined : s.byId[sessionId]?.cwd)
-  const workspaces = useWorkspaces(s => s)
-  // A plugin this package cannot import (ui-model-selection) says this session cannot
-  // send; its reason is already localized by whoever raised it.
-  const composerBlock = useComposerBlock(block => block)
-
   const [pickerOpen, setPickerOpen] = useState(false)
   const [pendingWorkspaceId, setPendingWorkspaceId] = useState<WorkspaceId | undefined>()
   const pickerAnchor = useRef<HTMLButtonElement>(null)
+
+  const pendingInteraction = useSessionStatus(snapshot =>
+    sessionId === undefined ? undefined : snapshot.get(sessionId)?.pendingInteraction)
+  const inputState = useInput(s => s)
+  const cwd = useSessions(s => !hero || sessionId === undefined ? undefined : s.byId[sessionId]?.cwd)
+  const trackWorkspaces = hero || pendingWorkspaceId !== undefined
+  const workspacesPhase = useWorkspaces(s => (trackWorkspaces ? s.phase : undefined))
+  const sessionWorkspaceId = useWorkspaces(s => (
+    !trackWorkspaces || sessionId === undefined
+      ? undefined
+      : s.items.find(workspace => workspace.sessionIds.includes(sessionId))?.workspaceId
+  ))
+  const sessionWorkspaceTitle = useWorkspaces(s => (
+    !hero || sessionId === undefined
+      ? undefined
+      : s.items.find(workspace => workspace.sessionIds.includes(sessionId))?.title
+  ))
+  const pendingWorkspaceTitle = useWorkspaces(s => (
+    !hero || pendingWorkspaceId === undefined
+      ? undefined
+      : s.items.find(workspace => workspace.workspaceId === pendingWorkspaceId)?.title
+  ))
+  const pendingWorkspaceExists = useWorkspaces(s => (
+    pendingWorkspaceId === undefined
+      ? false
+      : s.items.some(workspace => workspace.workspaceId === pendingWorkspaceId)
+  ))
+  // A plugin this package cannot import (ui-model-selection) says this session cannot
+  // send; its reason is already localized by whoever raised it.
+  const composerBlock = useComposerBlock(block => block)
 
   // Publishes the two live measurements floating View chrome reads off the
   // scroll body: the seat's height as --dsh-composer-height, so controls clear
@@ -61,40 +82,43 @@ export function ConversationContent(props: ConversationContentProps) {
     const content = scroller.closest<HTMLElement>('[data-conversation-content]')
     /* v8 ignore next -- the scroll body renders only inside the Conversation body. */
     if (content === null) return
+    let composerHeight: number | undefined
+    let viewportHeight: number | undefined
     let width: number | undefined
     seatObserver.current = new ResizeObserver(() => {
-      scroller.style.setProperty('--dsh-composer-height', `${seat.offsetHeight}px`)
-      scroller.style.setProperty(
-        '--dsh-conversation-viewport-height',
-        `${scroller.clientHeight}px`,
-      )
+      // Batch every layout read before mutating custom properties to avoid read/write thrashing.
+      const nextComposerHeight = seat.offsetHeight
+      const nextViewportHeight = scroller.clientHeight
+      const nextWidth = scroller.clientWidth
+      if (nextComposerHeight !== composerHeight) {
+        composerHeight = nextComposerHeight
+        scroller.style.setProperty('--dsh-composer-height', `${nextComposerHeight}px`)
+      }
+      if (nextViewportHeight !== viewportHeight) {
+        viewportHeight = nextViewportHeight
+        scroller.style.setProperty('--dsh-conversation-viewport-height', `${nextViewportHeight}px`)
+      }
       // The body is an ancestor of the whole transcript: write its property only when the width changes,
       // not on every report of the composer's height.
-      if (scroller.clientWidth === width) return
-      width = scroller.clientWidth
-      content.style.setProperty('--dsh-conversation-viewport-width', `${width}px`)
+      if (nextWidth !== width) {
+        width = nextWidth
+        content.style.setProperty('--dsh-conversation-viewport-width', `${nextWidth}px`)
+      }
     })
     seatObserver.current.observe(seat)
     // The scrollport's border box: its end inset changes only the content box, and no published length depends on that.
     seatObserver.current.observe(scroller, { box: 'border-box' })
   }, [])
 
-  const sessionWorkspace = sessionId === undefined
-    ? undefined
-    : workspaces.items.find(workspace => workspace.sessionIds.includes(sessionId))
-  const pendingWorkspace = workspaces.items.find(
-    workspace => workspace.workspaceId === pendingWorkspaceId,
-  )
-
   // Clear the pending pick once the session lands in it, or when the picked
   // workspace disappears from a ready list (deleted from the sidebar).
   useEffect(() => {
     if (pendingWorkspaceId === undefined) return
-    if (sessionWorkspace?.workspaceId === pendingWorkspaceId
-      || (workspaces.phase === 'ready' && pendingWorkspace === undefined)) {
+    if (sessionWorkspaceId === pendingWorkspaceId
+      || (workspacesPhase === 'ready' && !pendingWorkspaceExists)) {
       setPendingWorkspaceId(undefined)
     }
-  }, [pendingWorkspaceId, sessionWorkspace?.workspaceId, workspaces.phase, pendingWorkspace])
+  }, [pendingWorkspaceId, sessionWorkspaceId, workspacesPhase, pendingWorkspaceExists])
 
   const zone: InputZone | undefined =
     session === undefined || inputState === undefined ? undefined : { session, input: inputState }
@@ -109,18 +133,33 @@ export function ConversationContent(props: ConversationContentProps) {
   //      placeholder, never the deleted folder's name via cwd.
   // A title still automatic reads in the reader's language, matching the
   // sidebar row the same Workspace has there.
-  const storedChipTitle = pendingWorkspace?.title
-    ?? (sessionId === undefined
-      ? undefined
-      : sessionWorkspace?.title
-        ?? (workspaces.phase === 'ready' || cwd === undefined || cwd === ''
-          ? undefined
-          : workspaceLabel(cwd)))
+  const storedChipTitle = !hero
+    ? undefined
+    : pendingWorkspaceTitle
+      ?? (sessionId === undefined
+        ? undefined
+        : sessionWorkspaceTitle
+          ?? (workspacesPhase === 'ready' || cwd === undefined || cwd === ''
+            ? undefined
+            : workspaceLabel(cwd)))
   const chipTitle = storedChipTitle === undefined
     ? undefined
     : workspaceDisplayTitle(storedChipTitle, t('workspace.defaultName'))
 
-  const heroWorkspaceRow = (
+  const heroShellElement = useMemo(
+    () => (hero ? <HeroShell t={t} renderSlot={renderSlot} headline={props.headline} /> : null),
+    [hero, t, renderSlot, props.headline],
+  )
+  const viewsElement = useMemo(
+    () => (sessionId === undefined ? null : <Views />),
+    [Views, sessionId],
+  )
+  const widthControlsElement = useMemo(
+    () => <WidthControls container={body} phase={phase} />,
+    [WidthControls, body, phase],
+  )
+
+  const heroWorkspaceRow = !hero ? null : (
     <div className={css.heroWorkspaceRow}>
       <WorkspaceChip
         buttonRef={pickerAnchor}
@@ -132,7 +171,7 @@ export function ConversationContent(props: ConversationContentProps) {
       {renderSlot('conversation.hero.workspace', {
         open: pickerOpen,
         anchorRef: pickerAnchor,
-        selectedId: pendingWorkspaceId ?? sessionWorkspace?.workspaceId,
+        selectedId: pendingWorkspaceId ?? sessionWorkspaceId,
         onPick: (workspaceId) => {
           setPickerOpen(false)
           setPendingWorkspaceId(workspaceId)
@@ -177,8 +216,8 @@ export function ConversationContent(props: ConversationContentProps) {
 
   const composerBar = (
     <div className={clsx(css.composerStack, hero && css.composerHero)}>
-      {hero && <HeroShell t={t} renderSlot={renderSlot} headline={props.headline} />}
-      {hero && heroWorkspaceRow}
+      {heroShellElement}
+      {heroWorkspaceRow}
       {zone !== undefined && renderSlot('conversation.input.dock', zone)}
       {inputBar}
     </div>
@@ -213,12 +252,12 @@ export function ConversationContent(props: ConversationContentProps) {
       {renderSlot('conversation.hero.frame', { hero: hero && props.variant !== 'embedded' }, {
         children: (
           <div className={css.scrollBody} data-conversation-scroll="">
-            {sessionId === undefined ? null : <Views />}
+            {viewsElement}
             {composerSeat}
           </div>
         ),
       })}
-      <WidthControls container={body} phase={phase} />
+      {widthControlsElement}
     </div>
   )
 }

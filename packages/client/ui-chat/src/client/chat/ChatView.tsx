@@ -55,6 +55,9 @@ function observedInputs(
 
 type PendingInput = PendingSubmission | InboxState['next-step'][number]
 
+const EMPTY_STEERING: readonly InboxState['next-step'][number][] = []
+const EMPTY_PENDING: readonly PendingInput[] = []
+
 /** How long fold transitions stay enabled after a Turn stops running. */
 const MOTION_TAIL_MS = 800
 
@@ -177,10 +180,10 @@ export function ChatView({
     setFileOpenBusy(false)
   }, [])
 
-  const inboxSteering = useMemo(
-    () => inbox?.['next-step'].filter(message => message.source.kind === 'user') ?? [],
-    [inbox],
-  )
+  const inboxSteering = useMemo(() => {
+    const filtered = inbox?.['next-step'].filter(message => message.source.kind === 'user')
+    return filtered !== undefined && filtered.length > 0 ? filtered : EMPTY_STEERING
+  }, [inbox])
   const pendingSubmissions = useSession(s => s.pendingSubmissions)
   // Submission echoes still awaiting their durable counterpart. `order` is the
   // recompute trigger: durable user material always arrives as an append, and
@@ -192,7 +195,8 @@ export function ChatView({
       submission.placement !== 'queued' && !observed.rpcIds.has(submission.requestId)
     )), observed.lastInputTurn] as const
   }, [pendingSubmissions, order, nodeStore])
-  const pendingInputs = useMemo(() => {
+  const pendingInputs = useMemo<readonly PendingInput[]>(() => {
+    if (inboxSteering.length === 0 && visibleSubmissions.length === 0) return EMPTY_PENDING
     const local = new Map(visibleSubmissions.map(submission => [submission.requestId, submission]))
     // Admitted local identities outlive their bubbles until the Inbox claim watermark.
     const localIds = new Set(pendingSubmissions.filter(submission => submission.placement !== 'queued')
@@ -205,7 +209,8 @@ export function ChatView({
       local.delete(source.rpcId)
       return [submission]
     })
-    return [...pending, ...local.values()]
+    const merged = [...pending, ...local.values()]
+    return merged.length > 0 ? merged : EMPTY_PENDING
   }, [inboxSteering, pendingSubmissions, visibleSubmissions])
   const deferCollapse = deferCompletedTurns
     && !pendingInputs.some(item => 'requestId' in item && item.placement === 'transcript')
@@ -231,6 +236,13 @@ export function ChatView({
   const interactionIds = useInteractionIds(ids => ids)
   const textInteraction = useTextInteraction(scroll.columnRef, interactionSurfaceRef, dispatchInteraction, interactionIds)
   const flowContext = useMemo<ChatFlowHookContext>(() => ({ motion: scroll.motion }), [scroll.motion])
+  const chatFlow = useMemo(() => renderSlot('conversation.chat.flow', {
+    entries, pendingInputs, lastInputTurn, deferCollapse,
+    cwd, openFile: requestOpenFile, inspectCall, inspectRequest, forkAt, loadImage,
+  }, { hookContext: flowContext }), [
+    renderSlot, entries, pendingInputs, lastInputTurn, deferCollapse,
+    cwd, requestOpenFile, inspectCall, inspectRequest, forkAt, loadImage, flowContext,
+  ])
 
   return (
     <div className={css.frame}>
@@ -284,10 +296,7 @@ export function ChatView({
               fileImages={fileImages}
               renderCode={renderCode}
             >
-              {renderSlot('conversation.chat.flow', {
-                entries, pendingInputs, lastInputTurn, deferCollapse,
-                cwd, openFile: requestOpenFile, inspectCall, inspectRequest, forkAt, loadImage,
-              }, { hookContext: flowContext })}
+              {chatFlow}
             </MarkdownDelegateProvider>
             <div ref={interactionSurfaceRef} className={css.textInteraction} data-text-interaction-surface=""
               aria-hidden={textInteraction.active === null}>

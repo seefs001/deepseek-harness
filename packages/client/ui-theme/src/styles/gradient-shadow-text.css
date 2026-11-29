@@ -20,6 +20,12 @@ body {
   --dsw-menu-backdrop-filter: blur(40px) saturate(150%);
 }
 
+@media (pointer: coarse) {
+  html body {
+    --dsw-menu-backdrop-filter: none;
+  }
+}
+
 body[data-ds-dark-theme] [data-menu-material] {
   --dsw-elevation-stroke-color: var(--dsw-alias-border-l3);
 }

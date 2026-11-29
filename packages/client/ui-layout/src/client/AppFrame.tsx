@@ -146,6 +146,7 @@ export function AppFrame({
 }: AppFrameProps) {
   const layoutInfo = useStore(state => state.layoutInfo)
   const frameRef = useRef<HTMLDivElement | null>(null)
+  const sidebarColRef = useRef<HTMLDivElement | null>(null)
   const viewport = layoutInfo.viewportWidth
   const foldedLandscape = useFoldedLandscape(matches => matches)
 
@@ -222,34 +223,31 @@ export function AppFrame({
   // Steady-state viewport updates stay instant (AppFrame.module.css), and so
   // does a toggle arriving together with a viewport change — that is the
   // responsive auto-collapse firing mid window-resize, where easing would
-  // chase the live window edge. The counter restarts the settle window when a
-  // re-toggle interrupts a running transition.
-  const [animating, setAnimating] = useState(0)
+  // chase the live window edge. Adjusting state during render avoids a second
+  // synchronous child commit before paint while restarting the settle window on
+  // re-toggles.
   const trackToggle = `${sidebarCollapsed}:${layoutInfo.rightbarTrack}:${centeredSidebar}`
-  const previousToggle = useRef(trackToggle)
-  const previousViewport = useRef(viewport)
-  // Arm the transition before child layout effects measure the new column widths.
-  const animateTracks = previousViewport.current === viewport && (animating > 0 || previousToggle.current !== trackToggle)
-  useLayoutEffect(() => {
-    const viewportChanged = previousViewport.current !== viewport
-    previousViewport.current = viewport
-    if (viewportChanged) {
-      previousToggle.current = trackToggle
-      setAnimating(0)
-      return
-    }
-    if (previousToggle.current === trackToggle) return
-    previousToggle.current = trackToggle
-    setAnimating(token => token + 1)
-  }, [trackToggle, viewport])
+  const [trackAnimation, setTrackAnimation] = useState({ token: 0, toggle: trackToggle, viewport })
+  if (trackAnimation.viewport !== viewport) {
+    setTrackAnimation({ token: 0, toggle: trackToggle, viewport })
+  } else if (trackAnimation.toggle !== trackToggle) {
+    setTrackAnimation({ token: trackAnimation.token + 1, toggle: trackToggle, viewport })
+  }
+  const animating = trackAnimation.viewport === viewport ? trackAnimation.token : 0
+  const animateTracks = animating > 0
   useEffect(() => {
     if (animating === 0) return
     const frame = frameRef.current
     /* v8 ignore next -- the ref is always attached by effect time: the frame div renders unconditionally. */
     if (frame === null) return
-    const settle = () => { setAnimating(0) }
+    const settle = () => {
+      setTrackAnimation(current => current.token === 0 ? current : { ...current, token: 0 })
+    }
     const onTransitionEnd = (event: TransitionEvent) => {
-      if (event.target === frame && event.propertyName === 'grid-template-columns') settle()
+      if ((event.target === frame && event.propertyName === 'grid-template-columns')
+        || (drawer && event.target === sidebarColRef.current && event.propertyName === 'transform')) {
+        settle()
+      }
     }
     frame.addEventListener('transitionend', onTransitionEnd)
     const timer = setTimeout(settle, 600)
@@ -257,7 +255,8 @@ export function AppFrame({
       frame.removeEventListener('transitionend', onTransitionEnd)
       clearTimeout(timer)
     }
-  }, [animating])
+  }, [animating, drawer])
+  const onMaskClick = useCallback(() => { actions.toggleSidebar() }, [actions])
   const onDragEnd = useCallback(() => { setDragging(false) }, [])
   const onSidebarStart = useCallback(() => { sidebarBase.current = colsRef.current.sidebar; setDragging(true) }, [])
   const onSidebarDrag = useCallback((dx: number) => {
@@ -289,6 +288,12 @@ export function AppFrame({
   const main = useMemo(() => (
     <MainPanel usePanelInfo={usePanelInfo} renderSlot={renderSlot} />
   ), [usePanelInfo, renderSlot])
+  const rightbar = useMemo(() => renderSlot('rightbar', {
+    width: normal.rightbar,
+    viewportWidth: viewport,
+    canShow: normal.rightbar > 0,
+  }), [renderSlot, normal.rightbar, viewport])
+  const bottom = useMemo(() => renderSlot('shell.bottom', {}), [renderSlot])
   const overlays = useMemo(() => renderSlot('shell.overlay', {}), [renderSlot])
   // The leading seat serves drawers and fully hidden macOS sidebars.
   // Windows native captions keep their controls in the caption row instead.
@@ -321,20 +326,18 @@ export function AppFrame({
         usePanelInfo={usePanelInfo}
       />
       {drawer && <div className={css.drawerMask} data-sidebar-mask aria-hidden="true"
-        onClick={drawerOpen ? () => { actions.toggleSidebar() } : undefined} />}
-      <div className={css.sidebarCol}
+        onClick={drawerOpen ? onMaskClick : undefined} />}
+      <div ref={sidebarColRef} className={css.sidebarCol}
         style={drawer ? { width: sidebarWidth } : undefined}
         {...inertProps(drawer && sidebarCollapsed)}>
         {sidebar}
       </div>
       <>
         <CenterColumn inert={drawerOpen}>{main}</CenterColumn>
-        <RightbarColumn inert={drawerOpen}>
-          {renderSlot('rightbar', { width: normal.rightbar, viewportWidth: viewport, canShow: normal.rightbar > 0 })}
-        </RightbarColumn>
+        <RightbarColumn inert={drawerOpen}>{rightbar}</RightbarColumn>
       </>
       <div className={css.bottomRow} data-shell-bottom {...inertProps(drawerOpen)}>
-        {renderSlot('shell.bottom', {})}
+        {bottom}
       </div>
       <div className={css.overlayLayer} data-shell-overlay>
         {overlays}

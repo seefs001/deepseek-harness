@@ -318,6 +318,8 @@
   z-index: 71;
   box-sizing: border-box;
   border-right: none;
+  contain: layout style paint;
+  will-change: transform;
   transform: translateX(0);
   visibility: visible;
   transition: transform var(--ds-transition-duration-slow) var(--ds-ease-in-out);
@@ -341,9 +343,17 @@
   z-index: 70;
   background: var(--dsw-alias-bg-mask-1);
   backdrop-filter: var(--dsw-mask-blur);
+  contain: strict;
+  will-change: opacity;
   opacity: 0;
   pointer-events: none;
   transition: opacity var(--ds-transition-duration-slow) var(--ds-ease-in-out);
+}
+
+@media (pointer: coarse) {
+  .drawerMask {
+    backdrop-filter: none;
+  }
 }
 
 .frame[data-sidebar-drawer]:not([data-sidebar-collapsed]) .drawerMask {

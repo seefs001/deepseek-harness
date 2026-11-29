@@ -165,16 +165,16 @@ export function orderByRecency(
   sessionIds: readonly SessionId[],
   summaries: SessionListState['byId'],
 ): SessionId[] {
-  return sessionIds.flatMap((id) => {
+  const known: SessionSummary[] = []
+  for (const id of sessionIds) {
     const summary = summaries[id]
-    if (summary === undefined) return []
-    return [{ id, rank: summary.updatedAt }]
+    if (summary !== undefined) known.push(summary)
+  }
+  known.sort((a, b) => {
+    if (a.updatedAt !== b.updatedAt) return b.updatedAt - a.updatedAt
+    return a.id < b.id ? -1 : 1
   })
-    .sort((a, b) => {
-      if (a.rank !== b.rank) return b.rank - a.rank
-      return a.id < b.id ? -1 : 1
-    })
-    .map(member => member.id)
+  return known.map(summary => summary.id)
 }
 
 /**

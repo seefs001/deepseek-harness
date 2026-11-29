@@ -68,9 +68,11 @@ export class AnimatedRows extends Component<AnimatedRowsProps> {
     if (!this.armed || sameRows(previous, this.props) || previous.resetKey !== this.props.resetKey
       || !previous.ready || !this.props.ready || list === null
       || typeof list.animate !== 'function'
+      || list.closest('[inert]') !== null
       || window.matchMedia('(prefers-reduced-motion: reduce)').matches) return null
 
     const viewport = visibleViewport(list)
+    if (viewport.bottom <= viewport.top || viewport.right <= viewport.left) return null
     const positions = this.readPositions()
     const nextKeys = new Set(this.props.rowKeys)
     const removed = new Map<string, RowPosition>()

@@ -144,7 +144,11 @@ export class SessionCommandController {
       this.rejectCreation(error)
     }
     const sessionId = created.agent.id
-    if (workspace !== undefined) {
+    const alreadyAttached = workspace !== undefined
+      && request.sessionId === sessionId
+      && Array.isArray(workspace.sessionIds)
+      && workspace.sessionIds.includes(sessionId)
+    if (workspace !== undefined && !alreadyAttached) {
       try {
         await workspace.attachSession(sessionId)
       } catch (error) {

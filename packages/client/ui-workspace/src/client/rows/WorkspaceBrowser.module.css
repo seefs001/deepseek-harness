@@ -621,6 +621,10 @@
   overflow-wrap: anywhere;
 }
 
+:global([data-sidebar-drawer]) .listArea {
+  contain: layout style;
+}
+
 @media (pointer: coarse) {
   .searchInput,
   .renameInput {

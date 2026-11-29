@@ -14,7 +14,10 @@
  * are slot entries with their own behavior, so this component threads no
  * action callbacks and hosts no action surface.
  */
-import { type CSSProperties, type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import {
+  type CSSProperties, memo, type ReactNode, type RefObject, startTransition,
+  useCallback, useEffect, useMemo, useRef, useState,
+} from 'react'
 import clsx from 'clsx'
 import { WorkspaceDialogs } from './WorkspaceDialogs.tsx'
 import {
@@ -37,7 +40,7 @@ import {
   currentRowSessionId, deriveFlat, deriveGroups, deriveSearchResults, orderByRecency, sessionSearchIndex, owningGroupKey,
   owningParentFolder, pinCurrentBlank, reconcileManualOrder, sessionMemberIds, UNGROUPED_KEY,
 } from '../tree.ts'
-import { ProjectRowItem, SearchResultItem, SessionNodeItem } from './Rows.tsx'
+import { ProjectRowItem, type RowDragProps, SearchResultItem, SessionNodeItem } from './Rows.tsx'
 import { FLAT_SESSION_ORDER_KEY, type SessionGroupBy } from '../stores.ts'
 import { WorkspacePickFlow } from '../WorkspacePicker.tsx'
 import css from './WorkspaceBrowser.module.css'
@@ -292,6 +295,12 @@ type SessionTreeProps = Pick<
   revealSessionId?: SessionId | undefined
   /** Acknowledge that the chosen Session row has been revealed. */
   onSessionRevealed: (sessionId: SessionId) => void
+  /** Ref reporting whether the sidebar drawer is collapsed offscreen. */
+  drawerCollapsedRef: RefObject<boolean>
+  /** Mark that a background update arrived while the drawer was collapsed. */
+  markDrawerDirty: () => void
+  /** Monotonic token bumped after the drawer reopens with deferred updates. */
+  drawerSyncSeq: number
 }
 
 /** The list-empty placeholder — a glyph over the text; the archived-only view names its filter and offers the way back. */
@@ -311,7 +320,7 @@ function EmptySessions({ rowState, onLeaveArchivedOnly, t }: Pick<SessionTreePro
 }
 
 /** The scrolling session tree; unmounting drops the sessions subscription and the session watermarks. */
-function SessionTree({
+const SessionTree = memo(function SessionTree({
   list, useSessionStatus, startSession, open, workspaces, ungroupedSessionIds,
   rowState, onLeaveArchivedOnly,
   workspaceReady, animationResetKey, usePanelInfo, useSessionAccess, useWorkspaceAccess,
@@ -321,9 +330,18 @@ function SessionTree({
   nestWorkspaces, groupExpansion, setGroupExpanded,
   setSessionOrder, home, t,
   revealSessionId, onSessionRevealed, shortcuts,
+  drawerCollapsedRef, markDrawerDirty,
 }: SessionTreeProps) {
   const panelActive = usePanelInfo(info => info.activePanelId !== null)
-  const statuses = useSessionStatus(s => s)
+  const liveStatuses = useSessionStatus(s => s)
+  const committedStatusesRef = useRef(liveStatuses)
+  let statuses = liveStatuses
+  if (drawerCollapsedRef.current) {
+    if (liveStatuses !== committedStatusesRef.current) markDrawerDirty()
+    statuses = committedStatusesRef.current
+  } else {
+    committedStatusesRef.current = liveStatuses
+  }
   const current = panelActive
     ? undefined
     : currentRowSessionId(list)
@@ -468,6 +486,91 @@ function SessionTree({
     && workspaceDrag?.over?.id === rootGroups[0].workspaceId
     && workspaceDrag.over.half === 'before'
 
+  const newSessionShortcut = useMemo(() => shortcuts.find(row => row.id === 'session.new'), [shortcuts])
+  const onCreateWorkspace = useCallback((workspaceId: WorkspaceId) => {
+    setGroupExpanded(workspaceId, true)
+    startSession(workspaceId)
+  }, [setGroupExpanded, startSession])
+  const toggleDepsRef = useRef({
+    expandedByKey: new Map<string, boolean>(),
+    dropWatermarks,
+    withinGroup,
+    setGroupExpanded,
+  })
+  toggleDepsRef.current = {
+    expandedByKey: new Map(groups.map(group => [group.key, group.expanded])),
+    dropWatermarks,
+    withinGroup,
+    setGroupExpanded,
+  }
+  const groupToggleHandlers = useRef(new Map<string, () => void>())
+  const getGroupToggle = (groupKey: string): () => void => {
+    let handler = groupToggleHandlers.current.get(groupKey)
+    if (handler === undefined) {
+      if (groupToggleHandlers.current.size > 256) groupToggleHandlers.current.clear()
+      handler = () => {
+        const { expandedByKey, dropWatermarks: drop, withinGroup: inside, setGroupExpanded: setExpanded } = toggleDepsRef.current
+        const expanded = expandedByKey.get(groupKey) ?? false
+        if (expanded) drop(key => inside(key, groupKey))
+        setExpanded(groupKey, !expanded)
+      }
+      groupToggleHandlers.current.set(groupKey, handler)
+    }
+    return handler
+  }
+  const workspaceDragEndRef = useRef<() => void>(() => {})
+  workspaceDragEndRef.current = () => {
+    if (workspaceDrag?.over !== null && workspaceDrag?.over !== undefined) {
+      commitWorkspaceDrag(workspaceDrag, workspaceDrag.over)
+    } else {
+      setWorkspaceDrag(null)
+    }
+    workspaceDropCommitted.current = false
+  }
+  const idleWorkspaceDragCache = useRef(new Map<WorkspaceId, { start: () => void; end: () => void }>())
+  const getIdleWorkspaceDrag = (workspaceId: WorkspaceId): { start: () => void; end: () => void } => {
+    let cached = idleWorkspaceDragCache.current.get(workspaceId)
+    if (cached === undefined) {
+      if (idleWorkspaceDragCache.current.size > 256) idleWorkspaceDragCache.current.clear()
+      cached = {
+        start: () => {
+          workspaceDropCommitted.current = false
+          setWorkspaceDrag({ workspaceId, over: null })
+        },
+        end: () => { workspaceDragEndRef.current() },
+      }
+      idleWorkspaceDragCache.current.set(workspaceId, cached)
+    }
+    return cached
+  }
+  const sessionDragEndRef = useRef<(claimed: boolean) => void>(() => {})
+  sessionDragEndRef.current = (claimed: boolean) => {
+    if (!claimed && drag?.over !== null && drag?.over !== undefined) commitSessionDrag(drag, drag.over)
+    else setDrag(null)
+    sessionDropCommitted.current = false
+  }
+  const idleSessionDragCache = useRef(new Map<string, RowDragProps>())
+  const getIdleSessionDrag = (accountKey: string, sessionId: SessionNode['id'], pinned: boolean): RowDragProps => {
+    const cacheKey = `${accountKey}\0${sessionId}\0${pinned ? '1' : '0'}`
+    let cached = idleSessionDragCache.current.get(cacheKey)
+    if (cached === undefined) {
+      if (idleSessionDragCache.current.size > 512) idleSessionDragCache.current.clear()
+      cached = {
+        start: () => {
+          sessionDropCommitted.current = false
+          setDrag({ accountKey, sessionId, pinned, over: null })
+        },
+        active: false,
+        marker: null,
+        hover: () => {},
+        drop: () => {},
+        end: (claimed: boolean) => { sessionDragEndRef.current(claimed) },
+      }
+      idleSessionDragCache.current.set(cacheKey, cached)
+    }
+    return cached
+  }
+
   const rowKeys: string[] = groups.length === 0 ? ['empty'] : []
   const renderGroup = (group: GroupNode, depth: number): ReactNode => {
     const workspaceId = group.workspaceId
@@ -485,20 +588,17 @@ function SessionTree({
     const workspaceMarker = workspaceId !== undefined && workspaceDrag?.over?.id === workspaceId
       ? workspaceDrag.over.half
       : null
-    const workspaceDragProps = workspaceId === undefined ? undefined : {
-      start: () => {
-        workspaceDropCommitted.current = false
-        setWorkspaceDrag({ workspaceId, over: null })
-      },
-      end: () => {
-        if (workspaceDrag?.over !== null && workspaceDrag?.over !== undefined) {
-          commitWorkspaceDrag(workspaceDrag, workspaceDrag.over)
-        } else {
-          setWorkspaceDrag(null)
+    const workspaceDragProps = workspaceId === undefined
+      ? undefined
+      : workspaceDrag === null
+        ? getIdleWorkspaceDrag(workspaceId)
+        : {
+          start: () => {
+            workspaceDropCommitted.current = false
+            setWorkspaceDrag({ workspaceId, over: null })
+          },
+          end: () => { workspaceDragEndRef.current() },
         }
-        workspaceDropCommitted.current = false
-      },
-    }
     const hoverWorkspace = workspaceId === undefined || !compatibleDrag
       ? undefined
       : (half: 'before' | 'after') => {
@@ -552,21 +652,15 @@ function SessionTree({
           }}
       >
         <ProjectRowItem
-          newShortcut={shortcuts.find(row => row.id === 'session.new')}
+          newShortcut={newSessionShortcut}
           group={group}
           renderFactorySlot={renderFactorySlot} useContextMenu={useContextMenu} useContextMenuOpener={useContextMenuOpener}
           useWorkspaceAccess={useWorkspaceAccess}
           containsCurrentDescendant={currentAncestors.has(group.key)}
           home={home}
           t={t}
-          onToggle={() => {
-            if (group.expanded) dropWatermarks(key => withinGroup(key, group.key))
-            setGroupExpanded(group.key, !group.expanded)
-          }}
-          onCreate={(workspaceId) => {
-            setGroupExpanded(group.key, true)
-            startSession(workspaceId)
-          }}
+          onToggle={getGroupToggle(group.key)}
+          onCreate={onCreateWorkspace}
           drag={workspaceDragProps}
         />
         {childRows.length > 0 && (
@@ -581,30 +675,26 @@ function SessionTree({
           const compatibleTarget = sameGroupDrag && drag.pinned === node.pinned
           const normalizeHalf = (half: 'before' | 'after'): 'before' | 'after' =>
             node.blank ? 'after' : half
-          const dragProps = {
-            start: () => {
-              sessionDropCommitted.current = false
-              setDrag({ accountKey: group.key, sessionId: node.id, pinned: node.pinned, over: null })
-            },
-            active: compatibleTarget,
-            marker: sameGroupDrag && drag.over?.id === node.id ? drag.over.half : null,
-            hover: (half: 'before' | 'after') => {
-            /* v8 ignore next -- narrowing guard: Rows gates hover on `active`, which is false while the drag state is null. */
-              setDrag(d => (d === null ? d : {
-                ...d, over: { id: node.id, half: normalizeHalf(half) },
-              }))
-            },
-            drop: (half: 'before' | 'after') => {
-            /* v8 ignore next -- narrowing guard: Rows gates drop on `active`, which is false while the drag state is null. */
-              if (drag === null) return
-              commitSessionDrag(drag, { id: node.id, half: normalizeHalf(half) })
-            },
-            end: (claimed: boolean) => {
-              if (!claimed && drag?.over !== null && drag?.over !== undefined) commitSessionDrag(drag, drag.over)
-              else setDrag(null)
-              sessionDropCommitted.current = false
-            },
-          }
+          const dragProps = drag === null
+            ? getIdleSessionDrag(group.key, node.id, node.pinned)
+            : {
+              start: () => {
+                sessionDropCommitted.current = false
+                setDrag({ accountKey: group.key, sessionId: node.id, pinned: node.pinned, over: null })
+              },
+              active: compatibleTarget,
+              marker: sameGroupDrag && drag.over?.id === node.id ? drag.over.half : null,
+              hover: (half: 'before' | 'after') => {
+              /* v8 ignore next -- narrowing guard: Rows gates hover on `active`, which is false while the drag state is null. */
+                setDrag(d => (d === null ? d : {
+                  ...d, over: { id: node.id, half: normalizeHalf(half) },
+                }))
+              },
+              drop: (half: 'before' | 'after') => {
+                commitSessionDrag(drag, { id: node.id, half: normalizeHalf(half) })
+              },
+              end: (claimed: boolean) => { sessionDragEndRef.current(claimed) },
+            }
           return (
             <SessionNodeItem
               key={node.id}
@@ -672,13 +762,14 @@ function SessionTree({
       </AnimatedRows>
     </HoverCardGroup>
   )
-}
+})
 
 /** The flat "In one list" body: every session is one draggable top-level row. */
-function FlatList({
+const FlatList = memo(function FlatList({
   list, sessionIds, rowState, onLeaveArchivedOnly, useSessionStatus, useSessionAccess, open, onSessionRenameRequest,
   usePanelInfo, setSessionOrder, workspaceReady, animationResetKey,
   revealSessionId, onSessionRevealed, renderSlot, renderFactorySlot, useContextMenuOpener, useContextMenu, home, t,
+  drawerCollapsedRef, markDrawerDirty,
 }: Pick<
   SessionTreeProps,
   | 'useSessionStatus'
@@ -697,12 +788,23 @@ function FlatList({
   | 'onLeaveArchivedOnly'
   | 'home'
   | 't'
+  | 'drawerCollapsedRef'
+  | 'markDrawerDirty'
+  | 'drawerSyncSeq'
 > & {
   list: SessionListState
   sessionIds: readonly SessionId[]
 }) {
   const panelActive = usePanelInfo(info => info.activePanelId !== null)
-  const statuses = useSessionStatus(s => s)
+  const liveStatuses = useSessionStatus(s => s)
+  const committedStatusesRef = useRef(liveStatuses)
+  let statuses = liveStatuses
+  if (drawerCollapsedRef.current) {
+    if (liveStatuses !== committedStatusesRef.current) markDrawerDirty()
+    statuses = committedStatusesRef.current
+  } else {
+    committedStatusesRef.current = liveStatuses
+  }
   const rows = useMemo(
     () => deriveFlat(list, sessionIds, rowState, statuses),
     [list, sessionIds, rowState, statuses],
@@ -719,6 +821,33 @@ function FlatList({
     setDrag(null)
     const nextOrder = sessionDragOrder(sessionIds, rows, activeDrag, over)
     if (nextOrder !== undefined) setSessionOrder(FLAT_SESSION_ORDER_KEY, nextOrder)
+  }
+  const dragEndRef = useRef<(claimed: boolean) => void>(() => {})
+  dragEndRef.current = (claimed: boolean) => {
+    if (!claimed && drag?.over !== null && drag?.over !== undefined) commitDrag(drag, drag.over)
+    else setDrag(null)
+    dropCommitted.current = false
+  }
+  const idleDragCache = useRef(new Map<string, RowDragProps>())
+  const getIdleDrag = (sessionId: SessionNode['id'], pinned: boolean): RowDragProps => {
+    const cacheKey = `${sessionId}\0${pinned ? '1' : '0'}`
+    let cached = idleDragCache.current.get(cacheKey)
+    if (cached === undefined) {
+      if (idleDragCache.current.size > 512) idleDragCache.current.clear()
+      cached = {
+        start: () => {
+          dropCommitted.current = false
+          setDrag({ accountKey: FLAT_SESSION_ORDER_KEY, sessionId, pinned, over: null })
+        },
+        active: false,
+        marker: null,
+        hover: () => {},
+        drop: () => {},
+        end: (claimed: boolean) => { dragEndRef.current(claimed) },
+      }
+      idleDragCache.current.set(cacheKey, cached)
+    }
+    return cached
   }
   const now = Date.now()
   return (
@@ -738,6 +867,25 @@ function FlatList({
           const active = drag !== null && drag.pinned === node.pinned
           const normalizeHalf = (half: 'before' | 'after'): 'before' | 'after' =>
             node.blank ? 'after' : half
+          const dragProps = drag === null
+            ? getIdleDrag(node.id, node.pinned)
+            : {
+              start: () => {
+                dropCommitted.current = false
+                setDrag({ accountKey: FLAT_SESSION_ORDER_KEY, sessionId: node.id, pinned: node.pinned, over: null })
+              },
+              active,
+              marker: active && drag.over?.id === node.id ? drag.over.half : null,
+              hover: (half: 'before' | 'after') => {
+                setDrag(current => current === null ? current : {
+                  ...current, over: { id: node.id, half: normalizeHalf(half) },
+                })
+              },
+              drop: (half: 'before' | 'after') => {
+                commitDrag(drag, { id: node.id, half: normalizeHalf(half) })
+              },
+              end: (claimed: boolean) => { dragEndRef.current(claimed) },
+            }
           return (
             <SessionNodeItem
               key={node.id}
@@ -753,27 +901,7 @@ function FlatList({
                 ? () => { onSessionRevealed(node.id) }
                 : undefined}
               useSessionAccess={useSessionAccess}
-              drag={{
-                start: () => {
-                  dropCommitted.current = false
-                  setDrag({ accountKey: FLAT_SESSION_ORDER_KEY, sessionId: node.id, pinned: node.pinned, over: null })
-                },
-                active,
-                marker: active && drag.over?.id === node.id ? drag.over.half : null,
-                hover: (half) => {
-                  setDrag(current => current === null ? current : {
-                    ...current, over: { id: node.id, half: normalizeHalf(half) },
-                  })
-                },
-                drop: (half) => {
-                  if (drag !== null) commitDrag(drag, { id: node.id, half: normalizeHalf(half) })
-                },
-                end: (claimed) => {
-                  if (!claimed && drag?.over !== null && drag?.over !== undefined) commitDrag(drag, drag.over)
-                  else setDrag(null)
-                  dropCommitted.current = false
-                },
-              }}
+              drag={dragProps}
               home={home}
               t={t}
             />
@@ -782,7 +910,7 @@ function FlatList({
       </AnimatedRows>
     </HoverCardGroup>
   )
-}
+})
 
 interface RemoteSearchState {
   query: string
@@ -971,66 +1099,120 @@ export function WorkspaceBrowser({
   const sessionOrderByAccount = useStore(s => s.sessionOrderByAccount)
   // Archived sessions are not openable: the row stays visible under the
   // filter but a click explains instead of navigating.
-  const guardedOpen = (sessionId: SessionId): void => {
-    if (archivedSessionIds.includes(sessionId)) {
+  const archivedIdsRef = useRef(archivedSessionIds)
+  archivedIdsRef.current = archivedSessionIds
+  const guardedOpen = useCallback((sessionId: SessionId): void => {
+    if (archivedIdsRef.current.includes(sessionId)) {
       notifyArchivedNotOpenable()
       return
     }
     open(sessionId)
-  }
-  const leaveArchivedOnly = (): void => { actions.setArchivedFilter('default') }
+  }, [notifyArchivedNotOpenable, open])
+  const leaveArchivedOnly = useCallback((): void => {
+    actions.setArchivedFilter('default')
+  }, [actions])
   const workspaceReady = workspacePhase === 'ready' && workspaceStreamState !== 'loading'
+  const listAreaElRef = useRef<HTMLDivElement | null>(null)
+  const drawerCollapsedRef = useRef(false)
+  const drawerDirtyRef = useRef(false)
+  const [drawerSyncSeq, setDrawerSyncSeq] = useState(0)
+  const markDrawerDirty = useCallback(() => { drawerDirtyRef.current = true }, [])
+  const committedViewRef = useRef({ list, workspaces, archivedSessionIds, pinnedSessionIds })
+  let viewList = list
+  let viewWorkspaces = workspaces
+  let viewArchivedSessionIds = archivedSessionIds
+  let viewPinnedSessionIds = pinnedSessionIds
+  if (drawerCollapsedRef.current) {
+    const committed = committedViewRef.current
+    if (list !== committed.list || workspaces !== committed.workspaces
+      || archivedSessionIds !== committed.archivedSessionIds
+      || pinnedSessionIds !== committed.pinnedSessionIds) {
+      drawerDirtyRef.current = true
+    }
+    viewList = committed.list
+    viewWorkspaces = committed.workspaces
+    viewArchivedSessionIds = committed.archivedSessionIds
+    viewPinnedSessionIds = committed.pinnedSessionIds
+  } else {
+    committedViewRef.current = { list, workspaces, archivedSessionIds, pinnedSessionIds }
+  }
   const currentRowId = currentRowSessionId(list)
   const currentBlank = currentRowId !== undefined && list.byId[currentRowId]?.blank === true ? currentRowId : undefined
-  const ungroupedMemberIds = useMemo(() => {
-    const accounted = new Set(workspaces.flatMap(workspace => workspace.sessionIds))
-    return list.ids.filter(id => list.byId[id] !== undefined && !accounted.has(id))
-  }, [list, workspaces])
+  const viewCurrentRowId = viewList === list ? currentRowId : currentRowSessionId(viewList)
+  const viewCurrentBlank = viewCurrentRowId !== undefined && viewList.byId[viewCurrentRowId]?.blank === true
+    ? viewCurrentRowId
+    : undefined
   const orderState = useMemo(
     () => ({ pinnedSessionIds, archivedSessionIds }),
     [archivedSessionIds, pinnedSessionIds],
   )
-  const rowState = useMemo<SessionRowState>(
-    () => ({ ...orderState, archivedFilter }),
-    [orderState, archivedFilter],
+  const viewOrderState = useMemo(
+    () => ({ pinnedSessionIds: viewPinnedSessionIds, archivedSessionIds: viewArchivedSessionIds }),
+    [viewArchivedSessionIds, viewPinnedSessionIds],
   )
-  const flatMemberIds = useMemo(() => sessionMemberIds(list), [list])
-  const orderedWorkspaces = useMemo(() => workspaces.map((workspace) => {
-    const memberIds = workspace.sessionIds
+  const rowState = useMemo<SessionRowState>(
+    () => ({ ...viewOrderState, archivedFilter }),
+    [viewOrderState, archivedFilter],
+  )
+  const isFlat = groupBy === 'flat'
+  const orderedWorkspaces = useMemo<readonly WorkspaceView[]>(() => {
+    if (isFlat) return []
+    return viewWorkspaces.map((workspace) => {
+      const memberIds = workspace.sessionIds
+      const baseOrder = orderBy === 'updated'
+        ? orderByRecency(memberIds, viewList.byId)
+        : reconcileManualOrder(memberIds, sessionOrderByAccount[workspace.workspaceId], viewList.byId, viewOrderState)
+      return {
+        ...workspace,
+        sessionIds: pinCurrentBlank(
+          baseOrder,
+          viewCurrentBlank !== undefined && memberIds.includes(viewCurrentBlank) ? viewCurrentBlank : undefined,
+        ),
+      }
+    })
+  }, [isFlat, orderBy, sessionOrderByAccount, viewCurrentBlank, viewList.byId, viewOrderState, viewWorkspaces])
+  const orderedUngroupedSessionIds = useMemo<readonly SessionId[]>(() => {
+    if (isFlat) return []
+    const accounted = new Set(viewWorkspaces.flatMap(workspace => workspace.sessionIds))
+    const ungroupedMemberIds = viewList.ids.filter(id => viewList.byId[id] !== undefined && !accounted.has(id))
     const baseOrder = orderBy === 'updated'
-      ? orderByRecency(memberIds, list.byId)
-      : reconcileManualOrder(memberIds, sessionOrderByAccount[workspace.workspaceId], list.byId, orderState)
-    return {
-      ...workspace,
-      sessionIds: pinCurrentBlank(
+      ? orderByRecency(ungroupedMemberIds, viewList.byId)
+      : reconcileManualOrder(ungroupedMemberIds, sessionOrderByAccount[UNGROUPED_KEY], viewList.byId, viewOrderState)
+    return pinCurrentBlank(
+      baseOrder,
+      viewCurrentBlank !== undefined && ungroupedMemberIds.includes(viewCurrentBlank) ? viewCurrentBlank : undefined,
+    )
+  }, [isFlat, orderBy, sessionOrderByAccount, viewCurrentBlank, viewList, viewOrderState, viewWorkspaces])
+  const orderedFlatSessionIds = useMemo<readonly SessionId[]>(() => {
+    if (!isFlat) return []
+    const flatMemberIds = sessionMemberIds(viewList)
+    const baseOrder = orderBy === 'updated'
+      ? orderByRecency(flatMemberIds, viewList.byId)
+      : reconcileManualOrder(flatMemberIds, sessionOrderByAccount[FLAT_SESSION_ORDER_KEY], viewList.byId, viewOrderState)
+    return pinCurrentBlank(
+      baseOrder,
+      viewCurrentBlank !== undefined && flatMemberIds.includes(viewCurrentBlank) ? viewCurrentBlank : undefined,
+    )
+  }, [isFlat, orderBy, sessionOrderByAccount, viewCurrentBlank, viewList, viewOrderState])
+  const buildAllSessionOrders = useCallback((): Readonly<Record<string, readonly SessionId[]>> => {
+    const accounted = new Set(workspaces.flatMap(workspace => workspace.sessionIds))
+    const ungroupedMemberIds = list.ids.filter(id => list.byId[id] !== undefined && !accounted.has(id))
+    const flatMemberIds = sessionMemberIds(list)
+    const orderFor = (memberIds: readonly SessionId[], key: string): readonly SessionId[] => {
+      const baseOrder = orderBy === 'updated'
+        ? orderByRecency(memberIds, list.byId)
+        : reconcileManualOrder(memberIds, sessionOrderByAccount[key], list.byId, orderState)
+      return pinCurrentBlank(
         baseOrder,
         currentBlank !== undefined && memberIds.includes(currentBlank) ? currentBlank : undefined,
-      ),
+      )
     }
-  }), [currentBlank, list.byId, orderBy, orderState, sessionOrderByAccount, workspaces])
-  const orderedUngroupedSessionIds = useMemo(() => {
-    const baseOrder = orderBy === 'updated'
-      ? orderByRecency(ungroupedMemberIds, list.byId)
-      : reconcileManualOrder(ungroupedMemberIds, sessionOrderByAccount[UNGROUPED_KEY], list.byId, orderState)
-    return pinCurrentBlank(
-      baseOrder,
-      currentBlank !== undefined && ungroupedMemberIds.includes(currentBlank) ? currentBlank : undefined,
-    )
-  }, [currentBlank, list.byId, orderBy, orderState, sessionOrderByAccount, ungroupedMemberIds])
-  const orderedFlatSessionIds = useMemo(() => {
-    const baseOrder = orderBy === 'updated'
-      ? orderByRecency(flatMemberIds, list.byId)
-      : reconcileManualOrder(flatMemberIds, sessionOrderByAccount[FLAT_SESSION_ORDER_KEY], list.byId, orderState)
-    return pinCurrentBlank(
-      baseOrder,
-      currentBlank !== undefined && flatMemberIds.includes(currentBlank) ? currentBlank : undefined,
-    )
-  }, [currentBlank, flatMemberIds, list.byId, orderBy, orderState, sessionOrderByAccount])
-  const activeSessionOrders = useMemo<Readonly<Record<string, readonly SessionId[]>>>(() => Object.fromEntries([
-    ...orderedWorkspaces.map(workspace => [workspace.workspaceId, workspace.sessionIds] as const),
-    [UNGROUPED_KEY, orderedUngroupedSessionIds] as const,
-    [FLAT_SESSION_ORDER_KEY, orderedFlatSessionIds] as const,
-  ]), [orderedFlatSessionIds, orderedUngroupedSessionIds, orderedWorkspaces])
+    return Object.fromEntries([
+      ...workspaces.map(workspace => [workspace.workspaceId, orderFor(workspace.sessionIds, workspace.workspaceId)] as const),
+      [UNGROUPED_KEY, orderFor(ungroupedMemberIds, UNGROUPED_KEY)] as const,
+      [FLAT_SESSION_ORDER_KEY, orderFor(flatMemberIds, FLAT_SESSION_ORDER_KEY)] as const,
+    ])
+  }, [currentBlank, list, orderBy, orderState, sessionOrderByAccount, workspaces])
   useEffect(() => {
     if (workspacePhase !== 'ready') return
     actions.retainAccountKeys([
@@ -1043,8 +1225,9 @@ export function WorkspaceBrowser({
     if (list.phase !== 'ready' || workspaceReady || orderBy !== 'manual' || currentBlank === undefined) return
     // A first prompt can end blank pinning before the Workspace baseline arrives.
     // Preserve saved members until that baseline can establish departures.
+    const allOrders = buildAllSessionOrders()
     const changed: Record<string, readonly string[]> = {}
-    for (const [key, ids] of Object.entries(activeSessionOrders)) {
+    for (const [key, ids] of Object.entries(allOrders)) {
       if (key !== FLAT_SESSION_ORDER_KEY && workspacePhase !== 'ready') continue
       const saved = sessionOrderByAccount[key] ?? []
       if (ids[0] !== currentBlank || saved[0] === currentBlank) continue
@@ -1053,7 +1236,7 @@ export function WorkspaceBrowser({
     if (Object.keys(changed).length > 0) actions.syncSessionOrders(changed)
   }, [
     actions.syncSessionOrders,
-    activeSessionOrders,
+    buildAllSessionOrders,
     currentBlank,
     list.phase,
     orderBy,
@@ -1063,21 +1246,24 @@ export function WorkspaceBrowser({
   ])
   useEffect(() => {
     if (list.phase !== 'ready' || !workspaceReady || orderBy !== 'manual' || currentBlank === undefined) return
-    const moved = Object.entries(activeSessionOrders).some(([key, ids]) =>
+    const allOrders = buildAllSessionOrders()
+    const moved = Object.entries(allOrders).some(([key, ids]) =>
       ids[0] === currentBlank && sessionOrderByAccount[key]?.[0] !== currentBlank)
-    if (moved) actions.syncSessionOrders(activeSessionOrders)
+    if (moved) actions.syncSessionOrders(allOrders)
   }, [
     actions.syncSessionOrders,
-    activeSessionOrders,
+    buildAllSessionOrders,
     currentBlank,
     list.phase,
     orderBy,
     sessionOrderByAccount,
     workspaceReady,
   ])
-  const saveSessionOrder = (accountKey: string, order: readonly string[]): void => {
-    actions.setSessionOrder(accountKey, order, activeSessionOrders)
-  }
+  const buildAllSessionOrdersRef = useRef(buildAllSessionOrders)
+  buildAllSessionOrdersRef.current = buildAllSessionOrders
+  const saveSessionOrder = useCallback((accountKey: string, order: readonly string[]): void => {
+    actions.setSessionOrder(accountKey, order, buildAllSessionOrdersRef.current())
+  }, [actions])
   // The query outlives the tree and the input (both wide-only) so collapsing
   // does not silently drop an in-progress filter.
   const [query, setQuery] = useState('')
@@ -1113,6 +1299,34 @@ export function WorkspaceBrowser({
   // The list area is this section's own vertical scroller; the sidebar hands wheel
   // scrolling over its viewport to it once the navigation has moved away.
   const { bindScrollerRef } = useSectionScroller()
+  const bindListAreaRef = useCallback((node: HTMLDivElement | null): void => {
+    listAreaElRef.current = node
+    drawerCollapsedRef.current = node?.closest('[data-sidebar-drawer][data-sidebar-collapsed]') !== null
+    bindScrollerRef(wide ? node : null)
+  }, [bindScrollerRef, wide])
+  useEffect(() => {
+    const area = listAreaElRef.current
+    const frame = area?.closest<HTMLElement>('[data-sidebar-drawer]') ?? null
+    if (frame === null) {
+      drawerCollapsedRef.current = false
+      return
+    }
+    const syncDrawerVisibility = (): void => {
+      const collapsed = frame.hasAttribute('data-sidebar-drawer') && frame.hasAttribute('data-sidebar-collapsed')
+      drawerCollapsedRef.current = collapsed
+      if (!collapsed && drawerDirtyRef.current) {
+        drawerDirtyRef.current = false
+        startTransition(() => { setDrawerSyncSeq(seq => seq + 1) })
+      }
+    }
+    syncDrawerVisibility()
+    const observer = new MutationObserver(syncDrawerVisibility)
+    observer.observe(frame, {
+      attributes: true,
+      attributeFilter: ['data-sidebar-collapsed', 'data-sidebar-drawer'],
+    })
+    return () => { observer.disconnect() }
+  }, [wide])
   const focusSearch = useCallback(() => {
     searchInput.current?.focus({ preventScroll: true })
   }, [])
@@ -1132,9 +1346,9 @@ export function WorkspaceBrowser({
     changeSearchExpanded(false)
     open(sessionId)
   }
-  const acknowledgeSessionReveal = (sessionId: SessionId): void => {
+  const acknowledgeSessionReveal = useCallback((sessionId: SessionId): void => {
     setRevealSessionId(current => current === sessionId ? undefined : current)
-  }
+  }, [])
   useEffect(() => {
     if (normalizedQuery !== '') setRevealSessionId(undefined)
   }, [normalizedQuery])
@@ -1297,7 +1511,7 @@ export function WorkspaceBrowser({
               orderBy={orderBy}
               archivedFilter={archivedFilter}
               onGroupPick={actions.setGroupBy}
-              onOrderPick={(mode) => { actions.setOrderBy(mode, activeSessionOrders) }}
+              onOrderPick={(mode) => { actions.setOrderBy(mode, buildAllSessionOrdersRef.current()) }}
               onArchivedFilterPick={actions.setArchivedFilter}
               t={t}
             />
@@ -1361,7 +1575,7 @@ export function WorkspaceBrowser({
 
       {/* Always-mounted seat keeps the region's flex slot while the list
           itself is wide-only. */}
-      <div ref={wide ? bindScrollerRef : undefined} className={css.listArea} data-sidebar-list-area="">
+      <div ref={bindListAreaRef} className={css.listArea} data-sidebar-list-area="">
         {wide && (normalizedQuery !== ''
           ? (
             <SearchResults
@@ -1385,7 +1599,7 @@ export function WorkspaceBrowser({
               <FlatList
                 useSessionAccess={useSessionAccess}
                 usePanelInfo={usePanelInfo}
-                list={list}
+                list={viewList}
                 sessionIds={orderedFlatSessionIds}
                 rowState={rowState}
                 onLeaveArchivedOnly={leaveArchivedOnly}
@@ -1400,6 +1614,9 @@ export function WorkspaceBrowser({
                 setSessionOrder={saveSessionOrder}
                 revealSessionId={revealSessionId}
                 onSessionRevealed={acknowledgeSessionReveal}
+                drawerCollapsedRef={drawerCollapsedRef}
+                markDrawerDirty={markDrawerDirty}
+                drawerSyncSeq={drawerSyncSeq}
                 home={home}
                 t={t}
               />
@@ -1409,7 +1626,7 @@ export function WorkspaceBrowser({
                 useSessionAccess={useSessionAccess}
                 useWorkspaceAccess={useWorkspaceAccess}
                 usePanelInfo={usePanelInfo}
-                list={list}
+                list={viewList}
                 shortcuts={shortcuts}
                 useSessionStatus={useSessionStatus}
                 onSessionRenameRequest={requestSessionRename}
@@ -1431,6 +1648,9 @@ export function WorkspaceBrowser({
                 insertWorkspaceBefore={insertWorkspaceBefore}
                 revealSessionId={revealSessionId}
                 onSessionRevealed={acknowledgeSessionReveal}
+                drawerCollapsedRef={drawerCollapsedRef}
+                markDrawerDirty={markDrawerDirty}
+                drawerSyncSeq={drawerSyncSeq}
                 home={home}
                 t={t}
               />

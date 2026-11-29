@@ -1,5 +1,4 @@
 import type { ConversationSlotProps } from '../contract/slots.ts'
-import { conversationPhase } from '../contract/snapshot.ts'
 import { ConversationWidthControls } from './ConversationWidthControls.tsx'
 import css from './ConversationRoot.module.css'
 
@@ -12,12 +11,13 @@ const CONTENT_SLOTS = { widthControls: ConversationWidthControls }
  */
 export function ConversationMainPanel(props: ConversationSlotProps) {
   const { sessionId, useSession, useSessions, useConversation, renderSlot, renderFactorySlot, openWorkspace } = props
-  const session = useSession(s => s)
-  const conversation = useConversation(s => s)
-  const shellPhase = session === undefined || conversation === undefined
+  const hasActiveTargets = useConversation(c => c.activeTargets.size > 0)
+  const openState = useSession(s => s.openState)
+  const sessionPhase = useSession(s =>
+    (!s.blank && !s.awaitingFirstTurn) || s.running ? 'active' : s.promptAttempted ? 'engaging' : 'blank')
+  const shellPhase = sessionPhase === undefined || hasActiveTargets === undefined
     ? 'blank'
-    : conversationPhase(session, conversation)
-  const openState = session?.openState
+    : hasActiveTargets ? 'active' : sessionPhase
   const summaryBlank = useSessions(s => sessionId === undefined ? undefined : s.byId[sessionId]?.blank)
 
   // While a session is still replaying (loading + blank) the hero/docked
