@@ -29,9 +29,21 @@ export function canonicalHeader(header: EpochHeader): EpochHeader {
   }
 }
 
+const frozenSchemaJson = new WeakMap<ToolSchema, string>()
+
+function serializeSchema(schema: ToolSchema): string {
+  if (!Object.isFrozen(schema)) return JSON.stringify(schema)
+  let json = frozenSchemaJson.get(schema)
+  if (json === undefined) {
+    json = JSON.stringify(schema)
+    frozenSchemaJson.set(schema, json)
+  }
+  return json
+}
+
 /** Canonical JSON equality for tool schemas assembled through the same path. */
 function sameSchema(a: ToolSchema, b: ToolSchema): boolean {
-  return JSON.stringify(a) === JSON.stringify(b)
+  return a === b || serializeSchema(a) === serializeSchema(b)
 }
 
 /**

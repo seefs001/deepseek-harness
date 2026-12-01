@@ -18,7 +18,7 @@
 
 import { Context, Service } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
-import { snapshotJsonValue } from '@deepseek-ai/dsh-util-values'
+import { isJsonValue, snapshotJsonValue } from '@deepseek-ai/dsh-util-values'
 import { SessionLogOffset } from '@deepseek-ai/dsh-session'
 import type {
   Session,
@@ -109,6 +109,10 @@ export class SessionProjectionCache extends Service {
 
   private table?: KvTable<SessionId, CheckpointRecord>
   private readonly dirty = new Map<Session, DirtyState>()
+  private readonly summaryViewCache = new WeakMap<
+    CheckpointRecord,
+    { readonly keys: ProjectionKeySelection; readonly snapshot: ProjectionSnapshot | undefined }
+  >()
 
   constructor(ctx: Context, public config: Config) {
     super(ctx, 'sessionProjectionCache')
@@ -202,13 +206,26 @@ export class SessionProjectionCache extends Service {
     record: CheckpointRecord,
     keys?: ProjectionKeySelection,
   ): ProjectionSnapshot | undefined {
+    const cacheable = keys !== undefined && keys === this.ctx.sessionProjections.summaryKeys()
+    if (cacheable) {
+      const cached = this.summaryViewCache.get(record)
+      if (cached !== undefined && cached.keys === keys) return cached.snapshot
+    }
     const values = this.ctx.sessionProjections.viewCheckpoint(record.rows, keys)
     let asOfSeq: ProjectionSnapshot['asOfSeq'] | undefined
     for (const [key, row] of Object.entries(record.rows)) {
       if (!Object.hasOwn(values, key)) continue
       if (asOfSeq === undefined || row.seq < asOfSeq) asOfSeq = row.seq
     }
-    return asOfSeq === undefined ? undefined : { asOfSeq, values }
+    const snapshot = asOfSeq === undefined ? undefined : { asOfSeq, values }
+    if (cacheable) {
+      if (snapshot !== undefined) {
+        Object.freeze(snapshot.values)
+        Object.freeze(snapshot)
+      }
+      this.summaryViewCache.set(record, { keys, snapshot })
+    }
+    return snapshot
   }
 
   /**
@@ -269,6 +286,7 @@ export class SessionProjectionCache extends Service {
       session.id,
       identityOf(session.header, session.inheritedEventCount),
       rows,
+      true,
     )
   }
 
@@ -387,8 +405,15 @@ export class SessionProjectionCache extends Service {
   }
 
   /** Replace one session's stored record with its log identity and a detached snapshot of `rows`. */
-  private async put(id: SessionId, identity: CheckpointIdentity, rows: ProjectionCheckpoint): Promise<void> {
-    const detached = snapshotJsonValue(rows)
+  private async put(
+    id: SessionId,
+    identity: CheckpointIdentity,
+    rows: ProjectionCheckpoint,
+    alreadyDetached = false,
+  ): Promise<void> {
+    const detached = alreadyDetached
+      ? (isJsonValue(rows) ? rows : undefined)
+      : snapshotJsonValue(rows)
     if (detached === undefined) {
       throw new TypeError('projection checkpoint is not losslessly JSON-serializable (a unit state violates the plain-JSON contract)')
     }

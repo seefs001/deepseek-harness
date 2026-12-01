@@ -90,6 +90,14 @@ function snapshotChunk(chunk: StreamChunk): StreamChunk {
   return snapshot
 }
 
+function freezeTimedChunk(time: number, chunk: StreamChunk): TimedStreamChunk {
+  for (const field of Object.values(chunk)) {
+    if (field !== null && typeof field === 'object') return deepFreeze({ time, chunk })
+  }
+  Object.freeze(chunk)
+  return Object.freeze({ time, chunk })
+}
+
 function safeGap(previous: number, next: number): number | undefined {
   const gap = next - previous
   return Number.isSafeInteger(gap) && previous + gap === next ? gap : undefined
@@ -107,7 +115,7 @@ export class AssistantStreamAccumulator {
   push(value: TimedStreamChunk): TimedStreamChunk {
     const time = safeTime(value.time)
     const chunk = snapshotChunk(value.chunk)
-    const timed = deepFreeze({ time, chunk })
+    const timed = freezeTimedChunk(time, chunk)
     const previous = this.records.at(-1)
     switch (chunk.type) {
       case 'text-delta':

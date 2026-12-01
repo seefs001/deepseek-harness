@@ -152,9 +152,12 @@ export function idleWatchdog(
   let disposed = false
 
   const arm = (): void => {
-    if (timer !== undefined) clearTimeout(timer)
+    if (timer !== undefined) {
+      timer.refresh()
+      return
+    }
     timer = setTimeout(() => {
-      timeout.abort(reason)
+      if (outstanding) timeout.abort(reason)
     }, timeoutMs)
   }
 
@@ -176,8 +179,6 @@ export function idleWatchdog(
           expired.promise,
         ])
       } finally {
-        clearTimeout(timer)
-        timer = undefined
         outstanding = false
       }
     },

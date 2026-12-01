@@ -294,7 +294,7 @@ class RemoteStreamMuxConnection {
         if (writeFailure !== undefined) throw writeFailure.error
         written = this.send({ type: 'item', streamId, value })
         written.catch((error: unknown) => { writeFailure ??= { error } })
-        await this.backlogDrained(active.abort.signal)
+        if (this.queuedBytes > this.streamOutboxBytes) await this.backlogDrained(active.abort.signal)
         // A cancelled stream stops at once; it does not wait for other streams to drain the connection backlog.
         if (active.abort.signal.aborted) break
       }

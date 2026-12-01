@@ -89,12 +89,16 @@ function walkJsonValue(value: unknown, detach: boolean): JsonValue | true | unde
     } else if (parent.kind === 'array') {
       if (parent.target !== undefined) parent.target[parent.key] = item
     } else if (parent.target !== undefined) {
-      Object.defineProperty(parent.target, parent.key, {
-        value: item,
-        enumerable: true,
-        configurable: true,
-        writable: true,
-      })
+      if (parent.key === '__proto__') {
+        Object.defineProperty(parent.target, parent.key, {
+          value: item,
+          enumerable: true,
+          configurable: true,
+          writable: true,
+        })
+      } else {
+        parent.target[parent.key] = item
+      }
     }
   }
 

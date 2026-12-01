@@ -324,9 +324,15 @@ export function applyGrepTool(ctx: Context, caps: GrepToolCaps): void {
       if (run.noMatches) return { matches: [] }
 
       const all: GrepMatch[] = []
+      let lastRawPath: string | undefined
+      let lastRelativePath = ''
       for (const raw of parseGrepMatches(run.stdout)) {
+        if (raw.path !== lastRawPath) {
+          lastRawPath = raw.path
+          lastRelativePath = toWorkdirRelative(raw.path, run.workdir)
+        }
         const match: GrepMatch = {
-          path: toWorkdirRelative(raw.path, run.workdir),
+          path: lastRelativePath,
           lineNumber: raw.lineNumber,
           line: raw.line,
         }

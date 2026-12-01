@@ -27,36 +27,66 @@ export const name = 'terminal-bash'
 /** Required services: terminal registry, shared confinement policy, process substrate, and working directory. */
 export const inject = ['terminals', 'sandboxPolicy', 'subprocess', 'workingDirectory']
 
-interface SandboxModeFenceState {
+interface SandboxModeFenceEntry {
+  readonly owner: Agent
   pty: Context['terminals']
   sandboxPolicy: Context['sandboxPolicy']
 }
 
-const sandboxModeFences = new WeakMap<Agent, SandboxModeFenceState>()
+interface RootSandboxFenceRegistry {
+  readonly entries: Map<Session, SandboxModeFenceEntry>
+  dispose?: (() => void) | undefined
+}
+
+const rootSandboxFences = new WeakMap<Context, RootSandboxFenceRegistry>()
+
+function attachRootFence(root: Context, registry: RootSandboxFenceRegistry): void {
+  if (registry.dispose !== undefined) return
+  registry.dispose = root.on('internal/dispatch', (_mode, eventName, args) => {
+    if (eventName !== 'session/event') return
+    const [session, event] = args as [Session, SessionEvent]
+    if (event.type !== 'sandbox/mode') return
+    const entry = registry.entries.get(session)
+    if (entry === undefined) return
+    const folded = entry.sandboxPolicy.overrideOf(session) ?? null
+    const currentMode = folded ?? entry.sandboxPolicy.defaultMode
+    if (event.data.mode === currentMode || !entry.pty.hasOwnerActivity(entry.owner)) return
+    throw new Error(
+      `cannot change sandbox mode from "${currentMode}" to "${event.data.mode}" while persistent terminal sessions are open or being created; wait for creation to settle and close them first`,
+    )
+  }, { global: true })
+}
 
 function ensureSandboxModeFence(ctx: Context, owner: Agent): void {
-  const existing = sandboxModeFences.get(owner)
+  const root = owner.ctx[Context.root]
+  let registry = rootSandboxFences.get(root)
+  if (registry === undefined) {
+    registry = { entries: new Map() }
+    rootSandboxFences.set(root, registry)
+  }
+  const existing = registry.entries.get(owner.session)
   if (existing !== undefined) {
     existing.pty = ctx.terminals
     existing.sandboxPolicy = ctx.sandboxPolicy
     return
   }
-  const state: SandboxModeFenceState = {
+  const entry: SandboxModeFenceEntry = {
+    owner,
     pty: ctx.terminals,
     sandboxPolicy: ctx.sandboxPolicy,
   }
-  sandboxModeFences.set(owner, state)
-  owner.ctx.on('internal/dispatch', (_mode, eventName, args) => {
-    if (eventName !== 'session/event') return
-    const [session, event] = args as [Session, SessionEvent]
-    if (session !== owner.session || event.type !== 'sandbox/mode') return
-    const folded = state.sandboxPolicy.overrideOf(session) ?? null
-    const currentMode = folded ?? state.sandboxPolicy.defaultMode
-    if (event.data.mode === currentMode || !state.pty.hasOwnerActivity(owner)) return
-    throw new Error(
-      `cannot change sandbox mode from "${currentMode}" to "${event.data.mode}" while persistent terminal sessions are open or being created; wait for creation to settle and close them first`,
-    )
-  }, { global: true })
+  registry.entries.set(owner.session, entry)
+  attachRootFence(root, registry)
+  owner.ctx.effect(() => () => {
+    /* v8 ignore start -- teardown cleans up the shared dispatch fence when the last owner disposes */
+    if (registry.entries.get(owner.session) !== entry) return
+    registry.entries.delete(owner.session)
+    if (registry.entries.size === 0) {
+      registry.dispose?.()
+      registry.dispose = undefined
+    }
+    /* v8 ignore stop */
+  }, 'terminal-bash.sandboxModeFence')
 }
 
 function childEnvironment(spec: TerminalBackendSpawnSpec, dialect: ShellDialect): Record<string, string> {

@@ -1171,7 +1171,7 @@ export class ChatSnapshotBuilder implements ConversationViewBuilder<ChatConversa
     this.locations.touch(contentOnly)
     this.store.updateProcesses(processTurns, this.locations)
     this.store.settleBottom(input.timeline.turnOrder, this.locations)
-    if (structural || input.timeline !== this.timeline) {
+    if (structural || input.timeline.turnOrder !== this.timeline?.turnOrder) {
       this.navigation.rebuild(input.timeline, this.locations, this.store)
     } else {
       this.navigation.touch(turnsOf(contentOnly), this.locations, this.store)
