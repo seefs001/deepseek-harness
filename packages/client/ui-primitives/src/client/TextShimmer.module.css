@@ -27,6 +27,7 @@
   inset: 0;
   /* The moving mask must not enlarge any ancestor's scrollable area. */
   overflow: clip;
+  contain: layout style paint;
   pointer-events: none;
   user-select: none;
 }
@@ -60,9 +61,10 @@
 
 .sweep,
 .highlight {
+  will-change: transform;
   animation-duration: 1.5s;
   animation-delay: 0.3s;
-  animation-timing-function: steps(48, end);
+  animation-timing-function: linear;
   animation-iteration-count: infinite;
 }
 

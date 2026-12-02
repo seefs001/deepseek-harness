@@ -41,6 +41,7 @@
 
 .spinnerMotion {
   transform-origin: center;
+  will-change: transform;
   animation: dsh-state-dot-spin 1.5s linear infinite;
 }
 
@@ -57,8 +58,8 @@
 }
 
 .spinnerArc {
-  stroke-dasharray: 12 150;
-  animation: dsh-state-dot-dash 1.5s ease-in-out infinite;
+  stroke-dasharray: 18 150;
+  stroke-dashoffset: -3;
 }
 
 @keyframes dsh-state-dot-spin {

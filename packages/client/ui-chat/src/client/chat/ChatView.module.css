@@ -480,12 +480,12 @@
   width: max-content;
 }
 
-@media (pointer: coarse) {
-  .flowItem:not([hidden]):not([data-turn-process-hidden]):not([data-chat-motion]):not([data-chat-flow-kind='compaction']):not(:nth-last-child(-n+4)) {
-    content-visibility: auto;
-    contain-intrinsic-size: auto 96px;
-  }
+.flowItem:not([hidden]):not([data-turn-process-hidden]):not([data-chat-motion]):not([data-chat-flow-kind='compaction']):not(:nth-last-child(-n+4)) {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 96px;
+}
 
+@media (pointer: coarse) {
   .column[data-chat-motion] > :not([data-chat-motion]),
   .column[data-chat-motion] > :global([data-slot='conversation.chat.flow']) > :not([data-chat-motion]) {
     transition: none;
