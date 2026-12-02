@@ -14,12 +14,15 @@ describe('StateDot', () => {
     expect(dot.getAttribute('aria-hidden')).toBe('true')
   })
 
-  it('solid states are spans; ongoing is an svg loading spinner', () => {
+  it('solid states are spans; ongoing wraps an svg loading spinner in a composited span', () => {
     const { container, rerender } = render(<StateDot state="done" />)
     expect(container.firstElementChild?.tagName).toBe('SPAN')
+    expect(container.querySelector('svg')).toBeNull()
     rerender(<StateDot state="ongoing" />)
-    const spinner = container.firstElementChild as SVGSVGElement
-    expect(spinner.tagName).toBe('svg')
+    const wrapper = container.firstElementChild as HTMLSpanElement
+    expect(wrapper.tagName).toBe('SPAN')
+    const spinner = wrapper.querySelector('svg') as SVGSVGElement
+    expect(spinner).not.toBeNull()
     expect(spinner.querySelectorAll('rect')).toHaveLength(0)
     expect(spinner.getAttribute('viewBox')).toBe('0 0 24 24')
     expect(spinner.querySelector('g')).not.toBeNull()
@@ -34,7 +37,10 @@ describe('StateDot', () => {
     expect(dot.style.width).toBe('12px')
     expect(dot.style.height).toBe('12px')
     rerender(<StateDot state="ongoing" size={12} />)
-    const ring = container.firstElementChild as SVGSVGElement
+    const wrapper = container.firstElementChild as HTMLElement
+    expect(wrapper.style.width).toBe('12px')
+    expect(wrapper.style.height).toBe('12px')
+    const ring = wrapper.querySelector('svg') as SVGSVGElement
     expect(ring.getAttribute('width')).toBe('12')
     expect(ring.getAttribute('height')).toBe('12')
   })
@@ -45,7 +51,10 @@ describe('StateDot', () => {
     expect(dot.style.width).toBe('10px')
     expect(dot.style.height).toBe('10px')
     rerender(<StateDot state="ongoing" />)
-    const spinner = container.firstElementChild as SVGSVGElement
+    const wrapper = container.firstElementChild as HTMLElement
+    expect(wrapper.style.width).toBe('14px')
+    expect(wrapper.style.height).toBe('14px')
+    const spinner = wrapper.querySelector('svg') as SVGSVGElement
     expect(spinner.getAttribute('width')).toBe('14')
     expect(spinner.getAttribute('height')).toBe('14')
   })
@@ -69,7 +78,7 @@ describe('StateDot ongoing phase', () => {
   it('pins every loader animation to document time zero on mount', () => {
     const animations = [{ startTime: 42 }, { startTime: 7 }]
     const getAnimations = vi.fn(() => animations)
-    const proto = SVGElement.prototype as { getAnimations?: () => { startTime: number }[] }
+    const proto = HTMLElement.prototype as { getAnimations?: () => { startTime: number }[] }
     proto.getAnimations = getAnimations
     try {
       const { unmount } = render(<StateDot state="ongoing" />)
@@ -84,7 +93,7 @@ describe('StateDot ongoing phase', () => {
 
   it('re-pins animations that restart after mount', () => {
     const animations = [{ startTime: 0 }]
-    const proto = SVGElement.prototype as { getAnimations?: () => { startTime: number }[] }
+    const proto = HTMLElement.prototype as { getAnimations?: () => { startTime: number }[] }
     proto.getAnimations = () => animations
     try {
       const { container } = render(<StateDot state="ongoing" />)

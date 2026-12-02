@@ -16,7 +16,7 @@ export type StateDotState = 'done' | 'warning' | 'ongoing' | 'error' | 'idle'
  * element's own `animationstart` listener pins each restart.
  * @param element - the mounted loader, or null on unmount.
  */
-function syncSpinner(element: SVGSVGElement | null): void {
+function syncSpinner(element: HTMLSpanElement | null): void {
   if (element === null) return
   pinSpinner(element)
   element.addEventListener('animationstart', () => { pinSpinner(element) })
@@ -26,10 +26,10 @@ function syncSpinner(element: SVGSVGElement | null): void {
  * Set every CSS animation in the loader's subtree to start at document time zero.
  * @param element - the mounted loader.
  */
-function pinSpinner(element: SVGSVGElement): void {
+function pinSpinner(element: HTMLSpanElement): void {
   // jsdom (the unit lane) implements no Web Animations despite lib.dom's
   // non-optional typing; the optional call leaves that lane unsynced.
-  const spinner = element as { getAnimations?: SVGSVGElement['getAnimations'] }
+  const spinner = element as { getAnimations?: HTMLSpanElement['getAnimations'] }
   for (const animation of spinner.getAnimations?.({ subtree: true }) ?? []) animation.startTime = 0
 }
 
@@ -50,20 +50,26 @@ export function StateDot({ state, size, className, appearance = 'dot' }: {
   const edge = size ?? (state === 'ongoing' ? 14 : 10)
   if (state === 'ongoing') {
     return (
-      <svg
+      <span
         ref={syncSpinner}
         className={clsx(css.spinner, css.spinnerMotion, className)}
         data-state="ongoing"
-        width={edge}
-        height={edge}
-        viewBox="0 0 24 24"
+        style={{ width: edge, height: edge }}
         aria-hidden="true"
       >
-        <g>
-          <circle className={css.spinnerTrack} cx="12" cy="12" r="9.5" />
-          <circle className={css.spinnerArc} cx="12" cy="12" r="9.5" />
-        </g>
-      </svg>
+        <svg
+          width={edge}
+          height={edge}
+          style={{ width: edge, height: edge }}
+          viewBox="0 0 24 24"
+          aria-hidden="true"
+        >
+          <g>
+            <circle className={css.spinnerTrack} cx="12" cy="12" r="9.5" />
+            <circle className={css.spinnerArc} cx="12" cy="12" r="9.5" />
+          </g>
+        </svg>
+      </span>
     )
   }
   return (

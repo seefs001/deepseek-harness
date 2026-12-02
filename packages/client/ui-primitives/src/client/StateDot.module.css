@@ -35,6 +35,9 @@
  * breathing arc while the complete glyph rotates continuously. Both animations
  * share one 1.5s period so pinning their start times aligns them together. */
 .spinner {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   flex: none;
   color: var(--dsw-alias-label-tertiary);
 }
@@ -63,6 +66,7 @@
 }
 
 @keyframes dsh-state-dot-spin {
+  from { transform: rotate(0deg); }
   to { transform: rotate(360deg); }
 }
 
