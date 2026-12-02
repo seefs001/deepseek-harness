@@ -56,6 +56,10 @@ const SEARCH_DEBOUNCE_MS = 250
 const SEARCH_QUERY_MAX_CODE_UNITS = 500
 /** Non-blank Session rows visible per Workspace while no Session raises its watermark. */
 const SESSION_WATERMARK_BASE = 5
+/** Non-blank Session rows visible in the flat chronological list before expanding. */
+const FLAT_SESSION_WATERMARK_BASE = 40
+/** Incremental rows revealed per click in the flat chronological list. */
+const FLAT_SESSION_WATERMARK_STEP = 40
 /** Highest watermark that attention-bearing Sessions raise automatically; Show more and search reveals may exceed it. */
 const SESSION_WATERMARK_AUTO_MAX = 50
 
@@ -815,11 +819,20 @@ const FlatList = memo(function FlatList({
   const currentId = panelActive
     ? undefined
     : currentRowSessionId(list)
+  const [storedWatermark, setStoredWatermark] = useState(FLAT_SESSION_WATERMARK_BASE)
+  const [watermarkMotionKey, setWatermarkMotionKey] = useState(0)
+  const baseline = Math.max(FLAT_SESSION_WATERMARK_BASE, requiredWatermark(rows, currentId, revealSessionId))
+  const watermark = Math.max(storedWatermark, baseline)
+  if (watermark > storedWatermark) setStoredWatermark(watermark)
+  const collapsed = watermarkRows(rows, baseline)
+  const visible = watermarkRows(rows, watermark)
+  const visibleRows = visible.rows
+  const sessionsExpanded = visible.hiddenCount === 0
   const commitDrag = (activeDrag: DragState, over: NonNullable<DragState['over']>): void => {
     if (dropCommitted.current) return
     dropCommitted.current = true
     setDrag(null)
-    const nextOrder = sessionDragOrder(sessionIds, rows, activeDrag, over)
+    const nextOrder = sessionDragOrder(sessionIds, visibleRows, activeDrag, over)
     if (nextOrder !== undefined) setSessionOrder(FLAT_SESSION_ORDER_KEY, nextOrder)
   }
   const dragEndRef = useRef<(claimed: boolean) => void>(() => {})
@@ -850,20 +863,26 @@ const FlatList = memo(function FlatList({
     return cached
   }
   const now = Date.now()
+  const flatRowKeys = visibleRows.length === 0
+    ? ['empty']
+    : [
+      ...visibleRows.map(row => `session:${row.id}`),
+      ...(collapsed.hiddenCount > 0 ? ['overflow:flat'] : []),
+    ]
   return (
     <HoverCardGroup className={clsx(css.treeBody, css.wide)}>
       <AnimatedRows
         className={clsx(css.list, css.flatList)}
         role="tree"
         label={t('section.sessions')}
-        rowKeys={rows.length === 0 ? ['empty'] : rows.map(row => `session:${row.id}`)}
+        rowKeys={flatRowKeys}
         ready={list.phase === 'ready' && workspaceReady && drag === null}
-        resetKey={animationResetKey}
+        resetKey={JSON.stringify([animationResetKey, watermarkMotionKey])}
       >
-        {rows.length === 0 && (
+        {visibleRows.length === 0 && (
           <EmptySessions rowState={rowState} onLeaveArchivedOnly={onLeaveArchivedOnly} t={t} />
         )}
-        {rows.map((node) => {
+        {visibleRows.map((node) => {
           const active = drag !== null && drag.pinned === node.pinned
           const normalizeHalf = (half: 'before' | 'after'): 'before' | 'after' =>
             node.blank ? 'after' : half
@@ -907,6 +926,29 @@ const FlatList = memo(function FlatList({
             />
           )
         })}
+        {collapsed.hiddenCount > 0 && (
+          <button
+            type="button"
+            className={css.sessionOverflowButton}
+            data-row-key="overflow:flat"
+            aria-expanded={sessionsExpanded}
+            onClick={() => {
+              if (sessionsExpanded) {
+                setStoredWatermark(FLAT_SESSION_WATERMARK_BASE)
+                setWatermarkMotionKey(key => key + 1)
+                return
+              }
+              setStoredWatermark(visible.hiddenCount <= FLAT_SESSION_WATERMARK_STEP
+                ? Infinity
+                : watermark + FLAT_SESSION_WATERMARK_STEP)
+              setWatermarkMotionKey(key => key + 1)
+            }}
+          >
+            {sessionsExpanded
+              ? t('sessions.collapse')
+              : t('sessions.expand', { n: visible.hiddenCount })}
+          </button>
+        )}
       </AnimatedRows>
     </HoverCardGroup>
   )
