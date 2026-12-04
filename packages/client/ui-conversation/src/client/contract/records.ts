@@ -58,6 +58,8 @@ export interface AssistantTiming {
   firstTokenTime: number | null
   /** Final assistant/message timestamp. */
   completedTime: number
+  /** The recorded timing cannot be paired with the output usage for throughput. */
+  decodeUnavailable?: true
 }
 
 /** A finalized assistant message or an interruption-frozen streaming prefix. */

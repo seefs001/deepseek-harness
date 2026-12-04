@@ -24,7 +24,7 @@
  */
 
 import { z } from 'zod'
-import { assistantStreamFirstTokenTime } from '@deepseek-ai/dsh-llm'
+import { assistantStreamFirstTokenTime, canPairAssistantDecode } from '@deepseek-ai/dsh-llm'
 import type { ProjectionDefinition } from '@deepseek-ai/dsh-session-projection'
 
 
@@ -106,7 +106,7 @@ function usageOutputTokens(usage: unknown): number | null {
 /** The `sessionStats` unit registered on `ctx.sessionProjections` (exported for the unit spec). */
 export const sessionStatsProjectionDefinition = {
   key: 'sessionStats',
-  stateVersion: 1,
+  stateVersion: 2,
   stateSchema: sessionStatsStateSchema,
   init: () => ({
     turns: 0,
@@ -151,8 +151,8 @@ export const sessionStatsProjectionDefinition = {
           next.ttftMs += Math.max(0, firstToken - open.startTime)
           next.ttftSteps += 1
           const outputTokens = usageOutputTokens(event.data.usage)
-          if (outputTokens !== null) {
-            next.decodeMs += Math.max(0, event.time - firstToken)
+          if (outputTokens !== null && event.time > firstToken && canPairAssistantDecode(event.data.message, event.data.usage)) {
+            next.decodeMs += event.time - firstToken
             next.decodeTokens += outputTokens
           }
         }

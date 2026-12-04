@@ -7,7 +7,8 @@
 
 import { assertNever, deepFreeze, snapshotJsonValue } from '@deepseek-ai/dsh-util-values'
 import { BlockAssembler } from './assembler.ts'
-import type { ContentBlock, StreamChunk, ToolCallId } from './types.ts'
+import type { AssistantMessage } from './message.ts'
+import type { ContentBlock, StreamChunk, TokenUsage, ToolCallId } from './types.ts'
 
 /** One model chunk paired with its original Session timestamp. */
 export interface TimedStreamChunk {
@@ -345,6 +346,18 @@ export function assistantStreamFirstTokenTime(stream: readonly AssistantStreamRe
     if (time !== undefined) return time
   }
   return undefined
+}
+
+/**
+ * Whether the recorded step can pair output usage with its own delta timing.
+ * @param message - The settled assistant message.
+ * @param usage - The adapter's accounting for that message, if reported.
+ * @returns False for turn aggregates or reasoning without a timed token anchor.
+ */
+export function canPairAssistantDecode(message: AssistantMessage, usage: TokenUsage | undefined): boolean {
+  // Workbench used its reserved acp- routes before recording the usage scope.
+  if (usage?.outputTokensScope === 'turn' || message.source.provider.startsWith('acp-')) return false
+  return !message.content.some(block => block.type === 'reasoning' && block.text === '')
 }
 
 /**

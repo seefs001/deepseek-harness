@@ -75,7 +75,7 @@ export function deriveStats(nodes: ChatSnapshot['legacy']['nodes']): WindowStats
       ttftMs += reading.ttftMs
       ttftSteps += 1
     }
-    if (reading.decodeMs !== null && reading.outputTokens !== null) {
+    if (reading.decodeMs !== null && reading.decodeMs > 0 && reading.outputTokens !== null) {
       decodeMs += reading.decodeMs
       decodeTokens += reading.outputTokens
     }

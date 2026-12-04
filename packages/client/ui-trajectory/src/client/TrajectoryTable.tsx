@@ -365,6 +365,7 @@ function generationTime(metrics: AssistantMetricDetail, t: TrajectoryTranslate):
 function throughput(metrics: AssistantMetricDetail, t: TrajectoryTranslate): string {
   if (!metrics.usageProvided) return t('timing.usageUnavailable')
   if (metrics.outputTokens === null) return t('timing.outputTokensUnavailable')
+  if (metrics.decodeUnavailable) return t('timing.notRecorded')
   if (!metrics.timingRecorded || metrics.firstTokenTime === null) return t('timing.firstTokenUnavailable')
   if (metrics.completedTime === null) return t('status.pending')
   const generationSeconds = (metrics.completedTime - metrics.firstTokenTime) / 1_000

@@ -350,9 +350,8 @@ export interface SessionEventMap {
   'system/message': { turn: number; step: number; message: SystemMessage }
   /**
    * Assembled assistant message for one step (derived history uses this).
-   * Carries the step's `usage` when the adapter reported token accounting, so
-   * the model output and its accounting travel together (there is no separate
-   * usage record). `usage` is absent when the adapter reported none. A turn
+   * Carries `usage` when the adapter reported token accounting. Turn-level
+   * output usage may be attached to the final step for accounting. `usage` is absent when the adapter reported none. A turn
    * cancelled mid-stream finalizes its delivered text/reasoning prefix as this
    * event with `interrupted: true`; undispatched tool calls are absent. The
    * marker distinguishes that prefix without re-deriving interruption from turn

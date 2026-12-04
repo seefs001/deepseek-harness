@@ -127,6 +127,8 @@ export function aggregateTurn(turn: number, steps: readonly StatsStepMetrics[]):
   let modelUnknown = 0
   let decodeSum = 0
   let decodeUnknown = 0
+  let pairedDecode = 0
+  let pairedOutput = 0
   let outputSum = 0
   let outputUnknown = 0
   let toolSum = 0
@@ -146,6 +148,10 @@ export function aggregateTurn(turn: number, steps: readonly StatsStepMetrics[]):
     else decodeUnknown += 1
     if (isNumber(step.output)) outputSum += step.output
     else outputUnknown += 1
+    if (isNumber(step.decode) && step.decode > 0 && isNumber(step.output)) {
+      pairedDecode += step.decode
+      pairedOutput += step.output
+    }
     if (isNumber(step.tool)) {
       toolSum += step.tool
       toolPairable += 1
@@ -190,7 +196,7 @@ export function aggregateTurn(turn: number, steps: readonly StatsStepMetrics[]):
     model: modelUnknown === all ? null : modelSum,
     modelPending: modelUnknown,
     decode: decodeUnknown === all ? null : decodeSum,
-    tps: decodeSum > 0 && outputSum > 0 ? outputSum / (decodeSum / 1000) : null,
+    tps: pairedDecode > 0 && pairedOutput > 0 ? pairedOutput / (pairedDecode / 1000) : null,
     output: outputUnknown === all ? null : outputSum,
     tool: toolPairable === 0 ? null : toolSum,
     toolWall: toolWallMeasured ? toolWallSum : null,
@@ -411,7 +417,8 @@ export function aggregateTotals(turns: readonly StatsTurnMetrics[]): StatsTotals
   let modelSum = 0
   let modelMeasured = false
   let modelPending = 0
-  let decodeSum = 0
+  let pairedDecode = 0
+  let pairedOutput = 0
   let toolSum = 0
   let toolMeasured = false
   let toolPending = 0
@@ -441,7 +448,6 @@ export function aggregateTotals(turns: readonly StatsTurnMetrics[]): StatsTotals
       modelMeasured = true
     }
     modelPending += turn.modelPending
-    if (isNumber(turn.decode)) decodeSum += turn.decode
     if (isNumber(turn.tool)) {
       toolSum += turn.tool
       toolMeasured = true
@@ -460,9 +466,14 @@ export function aggregateTotals(turns: readonly StatsTurnMetrics[]): StatsTotals
   let cumulativeMeasured = false
   for (const turn of turns) {
     for (const step of turn.steps) {
-      if (!isNumber(step.context)) continue
-      cumulative += step.context
-      cumulativeMeasured = true
+      if (isNumber(step.context)) {
+        cumulative += step.context
+        cumulativeMeasured = true
+      }
+      if (isNumber(step.decode) && step.decode > 0 && isNumber(step.output)) {
+        pairedDecode += step.decode
+        pairedOutput += step.output
+      }
     }
   }
   return {
@@ -478,7 +489,7 @@ export function aggregateTotals(turns: readonly StatsTurnMetrics[]): StatsTotals
     ttftPending: ttftMeasured ? ttftPending : 0,
     model: modelMeasured ? modelSum : null,
     modelPending,
-    tps: outputMeasured && decodeSum > 0 && outputSum > 0 ? outputSum / (decodeSum / 1000) : null,
+    tps: pairedDecode > 0 && pairedOutput > 0 ? pairedOutput / (pairedDecode / 1000) : null,
     tool: toolMeasured ? toolSum : null,
     toolPending,
     toolWall: toolWallMeasured ? toolWallSum : null,

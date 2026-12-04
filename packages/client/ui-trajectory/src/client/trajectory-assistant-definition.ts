@@ -5,7 +5,7 @@ import type {
   RequestView,
 } from '@deepseek-ai/dsh-client-ui-conversation/client'
 import type { StreamChunk } from '@deepseek-ai/dsh-llm'
-import { assistantStreamFirstTokenTime } from '@deepseek-ai/dsh-llm/assistant-stream'
+import { assistantStreamFirstTokenTime, canPairAssistantDecode } from '@deepseek-ai/dsh-llm/assistant-stream'
 import type { SessionEvent } from '@deepseek-ai/dsh-session/types'
 import { trajectoryNode } from './trajectory-definition-common.ts'
 import type { TrajectoryPartialAssistant } from './trajectory-contract.ts'
@@ -272,6 +272,7 @@ function finalNode(
         stepStartTime: state.started ? state.startTime : null,
         firstTokenTime: state.firstTokenTime ?? null,
         completedTime: event.time,
+        ...canPairAssistantDecode(event.data.message, event.data.usage) ? {} : { decodeUnavailable: true },
       },
       ...(event.data.interrupted === true ? { interrupted: true } : {}),
     }

@@ -4,6 +4,7 @@ import type {
   ConversationNodeContext, ConversationNodeDefinition,
 } from '@deepseek-ai/dsh-client-ui-conversation/client'
 import type { StreamChunk } from '@deepseek-ai/dsh-llm'
+import { canPairAssistantDecode } from '@deepseek-ai/dsh-llm/assistant-stream'
 import type {} from '@deepseek-ai/dsh-llm-retry/types'
 import type { SessionEvent } from '@deepseek-ai/dsh-session/types'
 import type { AssistantChatData } from '../contract/chat-nodes.ts'
@@ -218,6 +219,7 @@ function finalNode(
         stepStartTime: context.start?.event.time ?? null,
         firstTokenTime: state.firstTokenTime ?? null,
         completedTime: event.time,
+        ...canPairAssistantDecode(event.data.message, event.data.usage) ? {} : { decodeUnavailable: true },
       },
       ...event.data.interrupted === true ? { interrupted: true } : {},
     }

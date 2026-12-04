@@ -4,7 +4,7 @@ import { extractTextContent } from '@deepseek-ai/dsh-llm/message'
 import type { SessionEventLike } from '@deepseek-ai/dsh-api-session-controller/client'
 import type { ImageAttachmentRef } from '@deepseek-ai/dsh-attachment'
 import type { AssistantMessage, ContentBlock, StreamChunk, UserMessage } from '@deepseek-ai/dsh-llm'
-import { assistantStreamFirstTokenTime } from '@deepseek-ai/dsh-llm/assistant-stream'
+import { assistantStreamFirstTokenTime, canPairAssistantDecode } from '@deepseek-ai/dsh-llm/assistant-stream'
 // Type-only: the PTC event members this fold reads.
 import type {} from '@deepseek-ai/dsh-tool-registry-ptc/types'
 import type {
@@ -427,6 +427,7 @@ export function foldEvent(
         ...next,
         messageTime: next.messageTime ?? event.time,
         usage: event.data.usage ?? next.usage,
+        ...canPairAssistantDecode(event.data.message, event.data.usage) ? {} : { decodeUnavailable: true },
         interrupted: event.data.interrupted === true,
         ...answer === null
           ? {}
@@ -638,7 +639,7 @@ export function stepMetrics(state: StatsStepState): StatsStepMetrics {
   const output = outputTokens(state.usage)
   const ttft = isNumber(start) && isNumber(first) ? Math.max(0, first - start) : null
   const model = isNumber(start) && isNumber(message) ? Math.max(0, message - start) : null
-  const decode = isNumber(first) && isNumber(message) ? Math.max(0, message - first) : null
+  const decode = !state.decodeUnavailable && isNumber(first) && isNumber(message) ? Math.max(0, message - first) : null
   const tps = isNumber(decode) && decode > 0 && isNumber(output) && output > 0
     ? output / (decode / 1000)
     : null

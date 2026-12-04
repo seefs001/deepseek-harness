@@ -36,7 +36,7 @@ export function assistantStepReading(node: AssistantNode): StepReading {
   const ttftMs = timing !== undefined && timing.stepStartTime !== null && timing.firstTokenTime !== null
     ? Math.max(0, timing.firstTokenTime - timing.stepStartTime)
     : null
-  const decodeMs = timing !== undefined && timing.firstTokenTime !== null
+  const decodeMs = timing !== undefined && !timing.decodeUnavailable && timing.firstTokenTime !== null
     ? Math.max(0, timing.completedTime - timing.firstTokenTime)
     : null
   return { ttftMs, decodeMs, outputTokens: usageOutputTokens(node.usage) }

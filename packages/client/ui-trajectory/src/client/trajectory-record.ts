@@ -25,6 +25,7 @@ export interface AssistantMetricDetail {
   completedTime: number | null
   usageProvided: boolean
   outputTokens: number | null
+  decodeUnavailable?: true
 }
 
 /** One source content block preserved in model order for the details panel. */

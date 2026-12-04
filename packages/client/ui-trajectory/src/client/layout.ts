@@ -767,6 +767,7 @@ function expandAssistant(
     completedTime: streaming ? null : finiteTime(node.time),
     usageProvided: usage !== undefined,
     outputTokens: Number.isFinite(usage?.outputTokens) ? usage?.outputTokens ?? null : null,
+    ...node.timing?.decodeUnavailable ? { decodeUnavailable: true } : {},
   }
   out.push({ absTime: nodeAbs, cell: message })
 

@@ -64,6 +64,7 @@ export interface StatsStepState {
   readonly ended: boolean
   readonly firstTokenTime: number | null
   readonly messageTime: number | null
+  readonly decodeUnavailable?: true
   readonly usage: StatsUsage | null
   readonly interrupted: boolean
   readonly toolPairs: number
