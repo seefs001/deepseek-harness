@@ -59,6 +59,9 @@ export const EXISTING_PLUGIN_ENTRY_EXPORTS = {
   ],
   '@deepseek-ai/dsh-cua': ['CuaConfig', 'installCua'],
   '@deepseek-ai/dsh-cua-macos': ['GUIDANCE'],
+  '@deepseek-ai/dsh-environment': [
+    'ENVIRONMENT_DAEMON_UPGRADE_REQUIRED', 'SANDBOX_DENIED', 'SANDBOX_UNAVAILABLE',
+  ],
   '@deepseek-ai/dsh-experimental-claude-code-mods': [
     'DEFAULT_TOOL_ALIASES', 'KNOWN_EVENTS', 'MODS_API_VERSION', 'SERVED_EVENTS', 'defineMod',
   ],
@@ -73,7 +76,7 @@ export const EXISTING_PLUGIN_ENTRY_EXPORTS = {
   ],
   '@deepseek-ai/dsh-goal-round-driver': ['renderGoalRoundPrompt'],
   '@deepseek-ai/dsh-host-directory-picker-auto': [
-    'BACKEND_PACKAGES', 'SURFACE_PACKAGES', 'canExecute', 'hasLinuxChooserBinary', 'resolveDirectoryPickerBackend',
+    'BACKEND_PACKAGES', 'canExecute', 'hasLinuxChooserBinary', 'resolveDirectoryPickerBackend',
   ],
   '@deepseek-ai/dsh-host-directory-picker-browse': ['boundedInsert', 'fullyQualified', 'raceAbort'],
   '@deepseek-ai/dsh-host-directory-picker-native': ['pickNativeDirectory'],
@@ -153,6 +156,11 @@ export const EXISTING_PLUGIN_ENTRY_EXPORTS = {
     'DEFAULT_CANDIDATE_LIMIT', 'DEFAULT_MAX_REFERENCE_BYTES', 'MAX_REFERENCES', 'SESSION_REFERENCE_SCHEME',
     'decodeSessionReferenceUri', 'encodeSessionReferenceUri', 'formatSessionReferenceMention',
     'parseSessionReferenceText',
+  ],
+  // Moved with the plugin entry from @deepseek-ai/dsh-session; the same exports the entry had before the split.
+  '@deepseek-ai/dsh-session-store': [
+    'Session', 'SessionPreparation', 'appendPluginRecord', 'canonicalHeader', 'foldSurface', 'headerEquals', 'pluginRecordOf',
+    'validateSessionLog',
   ],
   '@deepseek-ai/dsh-session-title': [
     'SessionTitleProviderId', 'fallbackSessionTitle', 'foldSessionTitle', 'normalizeSessionTitle',

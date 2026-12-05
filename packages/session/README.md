@@ -22,7 +22,7 @@ The session group keeps conversations durable, restores released log formats, an
 <a id="packages"></a>
 ## Packages
 
-The group covers durable storage (persistence seam, backends, checkpoint policy), projections, messaging, titles, and telemetry. Each package README owns its contract and configuration.
+The group covers durable storage (Session data service, persistence seam, backends, checkpoint policy), projections, messaging, titles, and telemetry. Each package README owns its contract and configuration.
 
 ### Persistence
 
@@ -35,10 +35,11 @@ The group covers durable storage (persistence seam, backends, checkpoint policy)
 | [`session-format-v2-to-v3/`](session-format-v2-to-v3/README.md) | Frozen V2 decoder and system-prompt, envelope, and PTC migration into V3 | library — no ctx key |
 | [`session-format-v3-to-v4/`](session-format-v3-to-v4/README.md) | V3 identity migration and V4 codec with generation-aware delivery validation | library — no ctx key |
 | [`session-format-catalog/`](session-format-catalog/README.md) | Generated static catalog of shipped adjacent migrations | library — no ctx key |
+| [`session-data-persisted/`](session-data-persisted/README.md) | Creates and opens in-memory Session data whose events reach the mounted persistence backend | `ctx.sessionData` |
 | [`session-persistence/`](session-persistence/README.md) | Defines the durable session-storage service and the shared write coordination every backend composes | `ctx.sessionPersistence` |
 | [`session-persistence-jsonl/`](session-persistence-jsonl/README.md) | Shipped backend: immutable canonical generation filenames per Session with exclusive successor publication, optionally Zstandard-compressed | registers on `ctx.sessionPersistence` |
 | [`session-checkpoint-policy/`](session-checkpoint-policy/README.md) | Makes model requests, top-level tool side effects, and completed steps durable before the next action | wraps `ctx.llm` and `ctx.tools` |
-| [`session-log-deepseek/`](session-log-deepseek/README.md) | Uploads the incremental canonical log as optional official DeepSeek request metadata | contributes `dsh_session_log` |
+| `session-log-deepseek/` | Uploads the incremental canonical log as optional official DeepSeek request metadata | contributes `dsh_session_log` |
 
 ### Projection
 
@@ -68,8 +69,8 @@ The group covers durable storage (persistence seam, backends, checkpoint policy)
 
 | Package | Role | ctx key |
 |---|---|---|
-| [`session-telemetry/`](session-telemetry/README.md) | Captures session activity and hands records to a configured reporting backend | `ctx.sessionTelemetry` |
-| [`session-telemetry-otel/`](session-telemetry-otel/README.md) | Delivers telemetry through OpenTelemetry logs in `FEEDBACK_ONLY` or `DISABLED` mode | registers on `ctx.sessionTelemetry` |
+| `session-telemetry/` | Captures session activity and hands records to a configured reporting backend | `ctx.sessionTelemetry` |
+| `session-telemetry-otel/` | Delivers telemetry through OpenTelemetry logs in `FEEDBACK_ONLY` or `DISABLED` mode | registers on `ctx.sessionTelemetry` |
 
 Only one title provider may register at a time; without one, the title service keeps its deterministic fallback. The subsystem pages below are the backend-neutral references for each family.
 

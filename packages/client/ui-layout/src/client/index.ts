@@ -195,6 +195,10 @@ export function apply(ctx: ClientContext): void {
       const { viewportWidth, narrowExpanded } = instance.getSnapshot().layoutInfo
       if (viewportWidth < SIDEBAR_DRAWER_BREAKPOINT && narrowExpanded) instance.actions.toggleSidebar()
     }
+    const sidebarOccupied: HostObservable<boolean> = {
+      getSnapshot: () => ctx.slots.entries('sidebar').length > 0,
+      subscribe: listener => ctx.slots.subscribe('sidebar', listener),
+    }
     const layout = new LayoutController(instance.actions, id =>
       ctx.slots.entries('main').some(entry => entry.options.key === id), panelInfo, dismissDrawer)
     const disposePanelInfo = ctx.slots.provideRoot({ hooks: { panelInfo: layout.panelInfo } })
@@ -211,7 +215,7 @@ export function apply(ctx: ClientContext): void {
         'shell.leading': { kind: 'single', scope: 'root' },
       },
       store,
-      inject: (): AppFrameInjected => ({ hooks: { foldedLandscape } }),
+      inject: (): AppFrameInjected => ({ hooks: { foldedLandscape, sidebarOccupied } }),
     }, AppFrame)
     const disposeShortcut = ctx.shortcuts.register({
       id: 'sidebar.left.toggle' as ShortcutCommandId, label: () => t('toggle'), aliases: ['sidebar', 'toggle left sidebar'],

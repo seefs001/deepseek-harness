@@ -108,7 +108,7 @@ type PanelMoreMenuProps =
 /** The panel list's More launcher: a panel-row button whose menu rows come from `sidebar.panellist.actions`. */
 function PanelMoreMenu({ wide, label, entries, onOpen, onPinnedChange, renderSlot }: PanelMoreMenuProps) {
   const [open, setOpen] = useState(false)
-  const onDismiss = (): void => { setOpen(false) }
+  const onDismiss = useCallback((): void => { setOpen(false) }, [])
   return (
     <Menu open={open} onClose={onDismiss} portal autoFocus className={css.moreAnchor} listClassName={css.moreMenu}
       anchor={(
@@ -253,6 +253,11 @@ export function SidebarRoot({
   // document-level outside-click listeners see it.
   // Each successful copy bumps the key so a repeated copy replays the toast.
   const [copiedToast, setCopiedToast] = useState<number | null>(null)
+  const clearCopiedToast = useCallback((): void => { setCopiedToast(null) }, [])
+  const openPanel = useCallback((id: string): void => {
+    const panel = panels.find(candidate => candidate.id === id)
+    if (panel !== undefined) selectPanel(panel.id)
+  }, [panels, selectPanel])
   const copyVersion = (version: string) => (): void => {
     void writeClipboard(version).then((ok) => {
       if (ok) setCopiedToast(seq => (seq ?? 0) + 1)
@@ -420,10 +425,7 @@ export function SidebarRoot({
                   label={t('panels.more')}
                   entries={panels.filter(({ id }) => id !== FIXED_PANEL_ID)
                     .map(({ id, label }) => ({ id, label, pinned: !unpinned.includes(id), active: id === activePanelId }))}
-                  onOpen={(id) => {
-                    const panel = panels.find(candidate => candidate.id === id)
-                    if (panel !== undefined) selectPanel(panel.id)
-                  }}
+                  onOpen={openPanel}
                   onPinnedChange={setPinned}
                   renderSlot={renderSlot}
                 />
@@ -438,7 +440,7 @@ export function SidebarRoot({
       </div>
 
       {copiedToast !== null && (
-        <Toast key={copiedToast} tone="success" text={t('version.copied')} onDone={() => { setCopiedToast(null) }} />
+        <Toast key={copiedToast} tone="success" text={t('version.copied')} onDone={clearCopiedToast} />
       )}
 
       {/* Footer actions stack above Settings in both sidebar widths. */}
