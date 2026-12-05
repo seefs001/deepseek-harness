@@ -67,6 +67,7 @@ function projectSessionConversation(snapshot: SessionSurfaceSnapshot): Projected
 
 /**
  * Fit one projected snapshot into an exact rendered JSON-object byte cap.
+ * Removing whole messages takes one pass over their serialized sizes.
  * @param snapshot - current-surface source observation.
  * @param label - host-provided display label serialized with the source.
  * @param maxBytes - maximum UTF-8 bytes for the serialized data object.
@@ -78,35 +79,29 @@ export function retainReferencedSession(
   maxBytes: number,
 ): { data: ReferencedSessionData; fullData: ReferencedSessionData; stats: ReferenceRetentionStats } | undefined {
   const original = projectSessionConversation(snapshot)
-  const retained = original.map(item => ({ ...item }))
-  let omittedMessages = 0
-  let droppedOmittedBytes = 0
-  const data = (): ReferencedSessionData => ({
+  const fullData: ReferencedSessionData = {
     sessionId: snapshot.session.id,
     label,
     cwd: snapshot.session.cwd ?? null,
     capturedThroughSeq: snapshot.capturedThroughSeq === null
       ? null
       : SessionSeq(snapshot.capturedThroughSeq),
-    conversation: retained.map(({ role, text }) => ({ role, text })),
-  })
-  const fullData = data()
-  const size = (): number => Buffer.byteLength(stringifyTagSafeJson(data()), 'utf8')
-
-  while (size() > maxBytes) {
-    const newestIndex = retained.length - 1
-    const dropIndex = retained.findIndex((item, index) => !item.checkpoint && index !== newestIndex)
-    if (dropIndex < 0) break
-    const removed = retained.splice(dropIndex, 1)[0]
-    /* v8 ignore next 3 -- dropIndex came from this exact array and is non-negative. */
-    if (removed === undefined) {
-      throw new Error('session-reference retention selected a missing message')
-    }
-    omittedMessages += 1
-    droppedOmittedBytes += Buffer.byteLength(removed.originalText, 'utf8')
+    conversation: original.map(({ role, text }) => ({ role, text })),
   }
+  const jsonBytes = (value: unknown): number => Buffer.byteLength(stringifyTagSafeJson(value))
+  // Each non-final entry owns its following comma. The newest entry is never removed.
+  const costs = fullData.conversation.map((message, index) => jsonBytes(message) + Number(index < original.length - 1))
+  let size = costs.reduce((sum, bytes) => sum + bytes, jsonBytes({ ...fullData, conversation: [] }))
+  let droppedOmittedBytes = 0
+  const retained = original.filter((item, index) => {
+    if (size <= maxBytes || item.checkpoint || index === original.length - 1) return true
+    size -= costs[index] as number // One cost per original message, in the same order.
+    droppedOmittedBytes += Buffer.byteLength(item.text)
+    return false
+  })
+  const omittedMessages = original.length - retained.length
 
-  while (size() > maxBytes) {
+  while (size > maxBytes) {
     let longestIndex = -1
     let longestBytes = 0
     for (const [index, item] of retained.entries()) {
@@ -116,25 +111,18 @@ export function retainReferencedSession(
         longestIndex = index
       }
     }
-    if (longestIndex < 0 || longestBytes === 0) return undefined
-    const overflow = size() - maxBytes
-    const target = Math.max(0, longestBytes - overflow)
     const item = retained[longestIndex]
-    /* v8 ignore next 3 -- longestIndex was selected from this exact array's entries. */
-    if (item === undefined) {
-      throw new Error('session-reference retention selected a missing longest message')
-    }
-    const shortened = truncateWithNotice(item.originalText, target)
-    /* v8 ignore next -- strictly lowering the byte target must change a complete-string retention result. */
-    if (shortened.text === retained[longestIndex]?.text) return undefined
-    retained[longestIndex] = { ...item, text: shortened.text, omittedBytes: shortened.omittedBytes }
+    if (item === undefined) return undefined
+    const shortened = truncateWithNotice(item.originalText, Math.max(0, longestBytes - (size - maxBytes)))
+    size += jsonBytes(shortened.text) - jsonBytes(item.text)
+    retained[longestIndex] = { ...item, ...shortened }
   }
 
   const compacted = original.some(item => item.checkpoint)
   const retainedOmittedBytes = retained.reduce((sum, item) => sum + item.omittedBytes, 0)
   const omittedBytes = retainedOmittedBytes + droppedOmittedBytes
   return {
-    data: data(),
+    data: { ...fullData, conversation: retained.map(({ role, text }) => ({ role, text })) },
     fullData,
     stats: {
       compacted,
@@ -148,17 +136,16 @@ export function retainReferencedSession(
 }
 
 function truncateWithNotice(text: string, maxOutputBytes: number): { text: string; omittedBytes: number } {
-  /* v8 ignore next -- callers invoke this only with a target smaller than the selected original text. */
-  if (Buffer.byteLength(text, 'utf8') <= maxOutputBytes) return { text, omittedBytes: 0 }
+  const bytes = Buffer.from(text, 'utf8')
   let low = 0
   let high = maxOutputBytes
-  let best = { text: '', omittedBytes: Buffer.byteLength(text, 'utf8') }
+  let best = { text: '', omittedBytes: bytes.length }
   while (low <= high) {
     const retainedBytes = Math.floor((low + high) / 2)
     const headBytes = Math.ceil(retainedBytes / 2)
     const tailBytes = Math.floor(retainedBytes / 2)
     const retainer = new TextRetainer({ kind: 'headTail', headBytes, tailBytes })
-    retainer.push(text)
+    retainer.push(bytes)
     const result = retainer.finish()
     // The complete source string was pushed before `finish()`, so omission is exact.
     /* v8 ignore next 3 -- complete-string TextRetainer input cannot report a lower bound. */
