@@ -1301,7 +1301,7 @@
               ]
             }
           },
-          "id": "{{message:1}}"
+          "id": "{{messageId}}"
         },
         "usage": {
           "inputTokens": 3,
@@ -1387,88 +1387,8 @@
       }
     },
     {
-      "type": "command/run",
-      "seq": 53,
-      "time": 0,
-      "data": {
-        "commandId": "{{command:1}}",
-        "name": "feedback",
-        "source": {
-          "kind": "user"
-        }
-      }
-    },
-    {
-      "type": "feedback/record",
-      "seq": 54,
-      "time": 0,
-      "data": {
-        "text": "The session needs a clearer explanation."
-      }
-    },
-    {
-      "type": "command/done",
-      "seq": 55,
-      "time": 0,
-      "data": {
-        "commandId": "{{command:1}}",
-        "kind": "success",
-        "text": "Feedback recorded for session {{parent}}\nAnonymous user: {{anonymous-user}}."
-      }
-    },
-    {
-      "type": "feedback/record",
-      "seq": 56,
-      "time": 0,
-      "data": {
-        "category": "other"
-      }
-    },
-    {
-      "type": "feedback/message-put",
-      "seq": 57,
-      "time": 0,
-      "data": {
-        "sessionId": "{{parent}}",
-        "item": {
-          "messageId": "{{message:1}}",
-          "rating": "negative",
-          "note": "Explain the result.",
-          "category": "task-result",
-          "version": "{{feedback-version:1}}",
-          "createdAt": 0,
-          "updatedAt": 0
-        }
-      }
-    },
-    {
-      "type": "feedback/message-put",
-      "seq": 58,
-      "time": 0,
-      "data": {
-        "sessionId": "{{parent}}",
-        "item": {
-          "messageId": "{{message:1}}",
-          "rating": "positive",
-          "note": "The explanation is clear now.",
-          "version": "{{feedback-version:2}}",
-          "createdAt": 0,
-          "updatedAt": 0
-        }
-      }
-    },
-    {
-      "type": "feedback/message-delete",
-      "seq": 59,
-      "time": 0,
-      "data": {
-        "sessionId": "{{parent}}",
-        "messageId": "{{message:1}}"
-      }
-    },
-    {
       "type": "turn/end",
-      "seq": 60,
+      "seq": 53,
       "time": 0,
       "data": {
         "turn": 1,
@@ -4697,7 +4617,7 @@
                   ]
                 }
               },
-              "id": "{{message:1}}"
+              "id": "{{messageId}}"
             },
             "usage": {
               "inputTokens": 3,
@@ -4795,130 +4715,8 @@
       "payload": {
         "sessionId": "{{parent}}",
         "event": {
-          "type": "command/run",
-          "seq": 53,
-          "time": 0,
-          "data": {
-            "commandId": "{{command:1}}",
-            "name": "feedback",
-            "source": {
-              "kind": "user"
-            }
-          }
-        }
-      }
-    },
-    {
-      "method": "session.event",
-      "payload": {
-        "sessionId": "{{parent}}",
-        "event": {
-          "type": "feedback/record",
-          "seq": 54,
-          "time": 0,
-          "data": {
-            "text": "The session needs a clearer explanation."
-          }
-        }
-      }
-    },
-    {
-      "method": "session.event",
-      "payload": {
-        "sessionId": "{{parent}}",
-        "event": {
-          "type": "command/done",
-          "seq": 55,
-          "time": 0,
-          "data": {
-            "commandId": "{{command:1}}",
-            "kind": "success",
-            "text": "Feedback recorded for session {{parent}}\nAnonymous user: {{anonymous-user}}."
-          }
-        }
-      }
-    },
-    {
-      "method": "session.event",
-      "payload": {
-        "sessionId": "{{parent}}",
-        "event": {
-          "type": "feedback/record",
-          "seq": 56,
-          "time": 0,
-          "data": {
-            "category": "other"
-          }
-        }
-      }
-    },
-    {
-      "method": "session.event",
-      "payload": {
-        "sessionId": "{{parent}}",
-        "event": {
-          "type": "feedback/message-put",
-          "seq": 57,
-          "time": 0,
-          "data": {
-            "sessionId": "{{parent}}",
-            "item": {
-              "messageId": "{{message:1}}",
-              "rating": "negative",
-              "note": "Explain the result.",
-              "category": "task-result",
-              "version": "{{feedback-version:1}}",
-              "createdAt": 0,
-              "updatedAt": 0
-            }
-          }
-        }
-      }
-    },
-    {
-      "method": "session.event",
-      "payload": {
-        "sessionId": "{{parent}}",
-        "event": {
-          "type": "feedback/message-put",
-          "seq": 58,
-          "time": 0,
-          "data": {
-            "sessionId": "{{parent}}",
-            "item": {
-              "messageId": "{{message:1}}",
-              "rating": "positive",
-              "note": "The explanation is clear now.",
-              "version": "{{feedback-version:2}}",
-              "createdAt": 0,
-              "updatedAt": 0
-            }
-          }
-        }
-      }
-    },
-    {
-      "method": "session.event",
-      "payload": {
-        "sessionId": "{{parent}}",
-        "event": {
-          "type": "feedback/message-delete",
-          "seq": 59,
-          "time": 0,
-          "data": {
-            "sessionId": "{{parent}}",
-            "messageId": "{{message:1}}"
-          }
-        }
-      }
-    },
-    {
-      "method": "session.event",
-      "payload": {
-        "sessionId": "{{parent}}",
-        "event": {
           "type": "turn/end",
-          "seq": 60,
+          "seq": 53,
           "time": 0,
           "data": {
             "turn": 1,

@@ -1836,8 +1836,8 @@ def smoke_sdk_snapshot_mode(
             raise AssertionError(f"advanced snapshot selected unexpected image occurrences: {targets}")
         feedback_types = [event.get("type") for event in result.events
                           if str(event.get("type")).startswith("feedback/")]
-        if feedback_types != ["feedback/record", "feedback/record", "feedback/message-put", "feedback/message-put", "feedback/message-delete"]:
-            raise AssertionError(f"advanced snapshot did not exercise all feedback mutations: {feedback_types}")
+        if feedback_types:
+            raise AssertionError(f"unexpected feedback events in {mode} snapshot: {feedback_types}")
         methods = [notification.method for notification in result.notifications]
         expected_children = 2 if mode == "native" else 0
         if methods.count("subagent.started") != expected_children or methods.count("subagent.finished") != expected_children:
