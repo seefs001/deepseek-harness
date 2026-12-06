@@ -179,12 +179,12 @@ export function orderByRecency(
 
 /**
  * Reconcile a browser-local manual order with current account membership.
- * Saved entries retain their relative order; new ordinary members follow them by recency.
+ * New ordinary members lead saved entries by recency; saved entries retain their relative order.
  * @param memberIds - authoritative account membership.
  * @param savedOrder - previously saved browser-local order.
  * @param summaries - current Session metadata; unknown new members wait for their summaries.
  * @param rowState - global pin and archive membership; only account members can supplement the order.
- * @returns saved relative positions plus missing members ordered by pin, recency, and archive status.
+ * @returns missing pinned and ordinary members newest first, then saved relative positions, then missing archives.
  */
 export function reconcileManualOrder(
   memberIds: readonly SessionId[],
@@ -215,7 +215,7 @@ export function reconcileManualOrder(
     if (archived.has(id)) archives.push(id)
     else ordinary.push(id)
   }
-  return [...pins, ...ordered, ...ordinary, ...archives]
+  return [...pins, ...ordinary, ...ordered, ...archives]
 }
 
 /**
@@ -319,7 +319,7 @@ function buildGroup(
   return { key, workspaceId, cwd, createdAt, label, sessions: [...members] }
 }
 
-/** Apply a stored Ungrouped order and append newly loose Sessions by recency. */
+/** Apply a stored Ungrouped order and prepend newly loose Sessions by recency. */
 function orderedUngrouped(
   members: readonly SessionSummary[],
   stored: readonly string[] | undefined,

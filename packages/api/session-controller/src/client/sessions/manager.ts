@@ -583,6 +583,7 @@ export class SessionManager {
   /** Apply immediately and retain for replay when a list response is in flight. */
   private recordMutation(mutation: SessionListMutation): void {
     if (this.disposed) return
+    if (mutation.kind === 'activity') this.engagedSessions.add(mutation.sessionId)
     this.listMutations?.push(mutation)
     this.summaries = applyMutation(this.summaries, mutation)
     this.notifier.markDirty()
@@ -719,6 +720,7 @@ export class SessionManager {
    */
   handleSessionActivity(sessionId: SessionId, updatedAt: number): void {
     this.recordMutation({ kind: 'activity', sessionId, updatedAt })
+    this.sessions.get(sessionId)?.handleBlank(false)
   }
 
   /**
@@ -843,8 +845,8 @@ function applyMutation(summaries: readonly SessionSummary[], mutation: SessionLi
         : summary)
     case 'activity':
       return summaries.map(summary => summary.sessionId === mutation.sessionId
-        && mutation.updatedAt > summary.updatedAt
-        ? { ...summary, updatedAt: mutation.updatedAt }
+        && (summary.blank || mutation.updatedAt > summary.updatedAt)
+        ? { ...summary, updatedAt: Math.max(summary.updatedAt, mutation.updatedAt), blank: false }
         : summary)
     case 'engaged':
       return summaries.map(summary => summary.sessionId === mutation.sessionId && summary.blank
