@@ -44,6 +44,7 @@ const TOOL_ACTIVITIES: Record<string, SubCallActivity> = {
   user_terminal_read: 'commands',
   run_code: 'commands',
   cua_run_code: 'commands',
+  codemode: 'commands',
   web_search: 'web',
   web_fetch: 'web',
   subagent: 'agents',
