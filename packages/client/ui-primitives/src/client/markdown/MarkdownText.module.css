@@ -174,9 +174,11 @@
   overflow: auto;
 }
 
+/* Plain inline rather than inline-flex: an atomic inline introduces a soft wrap
+   opportunity before trailing CJK closing punctuation (e.g. `。`, `、`, `，`),
+   leaving punctuation orphaned at the start of the next line. */
 .markdown :not(pre) > code {
-  display: inline-flex;
-  align-items: center;
+  display: inline;
   box-sizing: border-box;
   font: var(--dsw-font-markdown-code);
   font-family: var(--ds-font-family-code);
@@ -184,7 +186,9 @@
   background-color: var(--dsw-alias-markdown-inline-code);
   border: 0.5px solid var(--dsw-alias-border-l1);
   border-radius: var(--dsw-radius-sm);
-  padding: 0 5px;
+  padding: 1px 5px;
+  -webkit-box-decoration-break: clone;
+  box-decoration-break: clone;
 }
 
 .markdown :where(h1, h2, h3, h4, h5, h6) code {
@@ -325,6 +329,7 @@
    on hover/focus. An underline at rest reads badly inside the code chip, where
    it collides with monospace descenders and the pill background. */
 .fileMention {
+  display: inline;
   margin: 0;
   padding: 0;
   border: none;
