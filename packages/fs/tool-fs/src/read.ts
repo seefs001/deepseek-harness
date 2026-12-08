@@ -7,7 +7,7 @@
 import type { Context } from '@deepseek-ai/cordis'
 import { ToolArgsError, defineTool } from '@deepseek-ai/dsh-tools'
 import type { GenericCallView, ReadResultView, ToolResult } from '@deepseek-ai/dsh-tools'
-import type {} from '@deepseek-ai/dsh-fs'
+import type { FsVersion } from '@deepseek-ai/dsh-fs'
 import { buildWindow, formatReadOutput, langFromPath, readMetaFromMeta } from './read-render.ts'
 import { resolveRegularReadTarget } from './read-target.ts'
 import type { CallFileSelection } from './environment.ts'
@@ -61,6 +61,72 @@ export function parseReadArgs(args: { file_path: string; offset?: number; limit?
   return { filePath: args.file_path, offset, limit }
 }
 
+/** Maximum cached unchanged-read entries kept per session (LRU). */
+const MAX_CACHED_READS_PER_SESSION = 256
+
+/** Minimum rendered character length eligible for unchanged-read suppression. */
+const MIN_DEDUP_RENDERED_CHARS = 160
+
+interface CachedReadEntry {
+  version: FsVersion
+  path: string
+  offset: number
+  endLine: number
+  totalLines: number
+  truncatedByBytes: boolean
+  callId: string
+  renderedChars: number
+  count: number
+}
+
+interface DedupedReadHit {
+  path: string
+  offset: number
+  endLine: number
+  totalLines: number
+  count: number
+}
+
+interface TextBlockLike {
+  readonly type?: string
+  readonly text?: string
+}
+
+interface SessionMessagesLike {
+  deriveMessages?: () => readonly {
+    role?: string
+    source?: { kind?: string; callId?: string }
+    content?: readonly TextBlockLike[]
+  }[]
+}
+
+function measureContentTextChars(content: readonly TextBlockLike[] | undefined): number {
+  if (content === undefined) return 0
+  let total = 0
+  for (const block of content) {
+    if (block.type === 'text' && typeof block.text === 'string') total += block.text.length
+  }
+  return total
+}
+
+function isPriorReadInContext(session: SessionMessagesLike, entry: CachedReadEntry): boolean {
+  if (typeof session.deriveMessages !== 'function') return true
+  const minLiveChars = Math.max(64, Math.floor(entry.renderedChars * 0.85))
+  for (const message of session.deriveMessages()) {
+    if (message.role !== 'tool' || message.source?.kind !== 'tool') continue
+    if (message.source.callId !== entry.callId) continue
+    return measureContentTextChars(message.content) >= minLiveChars
+  }
+  return false
+}
+
+function formatDedupReadOutput(hit: DedupedReadHit): string {
+  const range = hit.endLine >= hit.offset
+    ? `lines ${hit.offset}-${hit.endLine}`
+    : `offset ${hit.offset}`
+  return `<path>${hit.path}</path>\n<type>file</type>\n<content>\n(Unchanged since earlier read in this session (${hit.count}x); ${range} of ${hit.totalLines} lines already in context. Reuse prior output instead of re-reading.)\n</content>`
+}
+
 /**
  * Register the `read` tool and its system-prompt guidance with the same lifetime.
  * @param ctx - the plugin context; registrations are effects scoped to it, and execution uses the files of each call's environment.
@@ -68,6 +134,18 @@ export function parseReadArgs(args: { file_path: string; offset?: number; limit?
  * @param selection - the plugin's selection of each call's files.
  */
 export function applyReadTool(ctx: Context, caps: ReadToolCaps, selection: CallFileSelection): void {
+  const sessionReads = new WeakMap<object, Map<string, CachedReadEntry>>()
+  const dedupedCalls = new Map<unknown, DedupedReadHit>()
+
+  function cacheForSession(session: object): Map<string, CachedReadEntry> {
+    let entries = sessionReads.get(session)
+    if (!entries) {
+      entries = new Map()
+      sessionReads.set(session, entries)
+    }
+    return entries
+  }
+
   ctx.tools.register(defineTool({
     name: 'read',
     guidance: {
@@ -141,6 +219,33 @@ export function applyReadTool(ctx: Context, caps: ReadToolCaps, selection: CallF
       // A concurrent write can only make a later guarded mutation fail stale and require reread.
       const { target, info } = await resolveRegularReadTarget(ctx, files, exec, input.filePath)
 
+      const session = exec.parent === undefined ? exec.agent?.session : undefined
+      const envKey = exec.environment?.id ?? 'local'
+      const cacheKey = `${envKey}\0${target.targetKey}\0${input.offset}\0${input.limit}`
+      if (session !== undefined) {
+        const entries = cacheForSession(session)
+        const prev = entries.get(cacheKey)
+        if (prev !== undefined && prev.version === info.version && isPriorReadInContext(session as SessionMessagesLike, prev)) {
+          prev.count += 1
+          entries.delete(cacheKey)
+          entries.set(cacheKey, prev)
+          dedupedCalls.set(exec.token, {
+            path: prev.path,
+            offset: prev.offset,
+            endLine: prev.endLine,
+            totalLines: prev.totalLines,
+            count: prev.count,
+          })
+          ctx.emit('fs/observed', target, { kind: 'present', version: info.version }, exec)
+          return {
+            path: prev.path,
+            offset: prev.offset,
+            lines: [],
+            totalLines: prev.totalLines,
+          }
+        }
+      }
+
       // Stream when the file is large OR size is unknown, so a size-less backend
       // never buffers an arbitrarily large file.
       const chunks = info.size === undefined || info.size >= caps.streamMinSize
@@ -158,11 +263,49 @@ export function applyReadTool(ctx: Context, caps: ReadToolCaps, selection: CallF
         lines: window.lines,
         totalLines: window.totalLines,
       }
+      if (session !== undefined) {
+        const renderedChars = formatReadOutput(outcome.path, {
+          offset: outcome.offset,
+          lines: outcome.lines,
+          totalLines: outcome.totalLines,
+          ...window.truncatedByBytes ? { truncatedByBytes: true } : {},
+        }).length
+        const entries = cacheForSession(session)
+        entries.delete(cacheKey)
+        if (renderedChars >= MIN_DEDUP_RENDERED_CHARS) {
+          if (entries.size >= MAX_CACHED_READS_PER_SESSION) {
+            const oldest = entries.keys().next().value
+            if (oldest !== undefined) entries.delete(oldest)
+          }
+          entries.set(cacheKey, {
+            version: info.version,
+            path: outcome.path,
+            offset: outcome.offset,
+            endLine: outcome.lines.at(-1)?.number ?? Math.max(0, outcome.offset - 1),
+            totalLines: outcome.totalLines,
+            truncatedByBytes: window.truncatedByBytes,
+            callId: exec.callId,
+            renderedChars,
+            count: 1,
+          })
+        }
+      }
       // Record the present observation (a no-op when no policy plugin listens). The
       // read already succeeded; an fs/observed listener is contractually a
       // synchronous, side-effect-only recorder.
       ctx.emit('fs/observed', target, { kind: 'present', version: info.version }, exec)
       return outcome
+    },
+    projectContent(exec, result) {
+      const hit = dedupedCalls.get(exec.token)
+      if (hit === undefined) return undefined
+      dedupedCalls.delete(exec.token)
+      if (result.isError) return undefined
+      return [{ type: 'text', text: formatDedupReadOutput(hit) }]
+    },
+    finalizeContent(exec) {
+      dedupedCalls.delete(exec.token)
+      return undefined
     },
     // Result-time display: a `read` card carrying the structured line window a
     // capable UI renders as a line-numbered, syntax-highlighted view. The

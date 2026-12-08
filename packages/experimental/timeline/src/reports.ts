@@ -26,6 +26,7 @@ interface Work {
   agent: Agent
   timer: ReturnType<typeof setTimeout> | undefined
   retryAt: Map<number, number>
+  failCount: Map<number, number>
   snapshot: Snapshot | undefined
   snapshotCurrent: boolean
   rollupSnapshot: Snapshot | undefined
@@ -113,6 +114,7 @@ export function installReports(ctx: Context, config: Config, storage: TimelineSt
       agent,
       timer: undefined,
       retryAt: new Map(),
+      failCount: new Map(),
       snapshot: undefined,
       snapshotCurrent: false,
       rollupSnapshot: undefined,
@@ -231,9 +233,13 @@ export function installReports(ctx: Context, config: Config, storage: TimelineSt
       try {
         await run(AbortSignal.any([signal, controller.signal]))
         entry.retryAt.delete(level)
+        entry.failCount.delete(level)
       } catch (error: unknown) {
         signal.throwIfAborted()
-        entry.retryAt.set(level, Date.now() + MINUTE_MS)
+        const count = (entry.failCount.get(level) ?? 0) + 1
+        entry.failCount.set(level, count)
+        const delayMs = count >= 4 ? MINUTE_MS * 5 : MINUTE_MS
+        entry.retryAt.set(level, Date.now() + delayMs)
         failure = { id, error }
       } finally {
         clearTimeout(timer)
@@ -249,7 +255,10 @@ export function installReports(ctx: Context, config: Config, storage: TimelineSt
         uiLanguage: config.uiLanguage,
         levelPrompts: config.levelPrompts,
         reportMaxTokens: config.reportMaxTokens,
+        ...(config.reportProvider === undefined ? {} : { reportProvider: config.reportProvider }),
+        ...(config.reportModel === undefined ? {} : { reportModel: config.reportModel }),
         ...(config.reportReasoningEffort === undefined ? {} : { reportReasoningEffort: config.reportReasoningEffort }),
+        maxInputChars: config.maxInputChars,
         summaryPrompt: config.summaryPrompt,
         maxResponseBytes: config.maxResponseBytes,
       }
@@ -434,6 +443,7 @@ export function installReports(ctx: Context, config: Config, storage: TimelineSt
       entry.snapshot = undefined
       entry.rollupSnapshot = undefined
       entry.retryAt.clear()
+      entry.failCount.clear()
       entry.controller?.abort(disabled)
     }
   })
