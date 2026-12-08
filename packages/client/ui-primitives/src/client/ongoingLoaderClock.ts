@@ -1,10 +1,10 @@
-/** Period shared by the loader's three CSS animations; the phase is taken modulo it. */
-const LOADER_PERIOD_MS = 1500
+/** Period of the loader's CSS rotation animation; the phase is taken modulo it. */
+const LOADER_PERIOD_MS = 2000
 
 /** Custom property carrying the loader's negative animation delay. */
 const PHASE_PROPERTY = '--dsh-state-dot-phase'
 
-/** Transient attribute whose stylesheet rule suspends the three animations before they re-align. */
+/** Transient attribute whose stylesheet rule suspends the animation before it re-aligns. */
 const RESTART_ATTRIBUTE = 'data-state-dot-restart'
 
 /**
@@ -49,12 +49,12 @@ function startedOnFirstFrame(frames: SixFrames): boolean {
 }
 
 /**
- * Keeps one ongoing loader's three CSS animations on the document clock by
- * writing their negative `animation-delay`.
+ * Keeps one ongoing loader's CSS rotation animation on the document clock by
+ * writing its negative `animation-delay`.
  *
  * Mount writes a commit-time fallback and requests one anchoring frame. An
  * accepted run does no further work. A late report or a natural CSS cancel
- * suspends the animations and restores them on the next rendered frame; that
+ * suspends the animation and restores it on the next rendered frame; that
  * recovery attempt alone samples following frames to confirm the new run.
  * `animationstart` and `animationcancel` are observed passively: the clock
  * never reads running animations, computed styles, layout, or a timer.

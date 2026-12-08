@@ -12,10 +12,10 @@ import { IconCheckOutlineRegular } from './icons/index.tsx'
 export type StateDotState = 'done' | 'warning' | 'ongoing' | 'error' | 'idle'
 
 /**
- * Render the ongoing loader: a static track behind one arc that turns once per
- * 1.5 seconds while both of its ends breathe.
+ * Render the ongoing loader: a static track behind one fixed quarter-ring arc
+ * that turns steadily once per 2 seconds.
  *
- * The three animations are compositor-driven CSS transforms. OngoingLoaderClock
+ * The rotation is a single compositor-driven CSS transform. OngoingLoaderClock
  * gives each visible loader the same frame-aligned negative animation-delay,
  * so loaders that appear at different moments rotate in phase.
  * @param props.edge - outer diameter in px.
@@ -44,10 +44,7 @@ function OngoingLoader({ edge, className }: { edge: number; className?: string |
       aria-hidden="true"
     >
       <span className={css.spinnerTrack} />
-      <span className={css.spinnerRotor}>
-        <span className={css.spinnerClip} data-side="left"><span className={css.spinnerArc} /></span>
-        <span className={css.spinnerClip} data-side="right"><span className={css.spinnerArc} /></span>
-      </span>
+      <span className={css.spinnerArc} />
     </span>
   )
 }
