@@ -92,8 +92,11 @@ export interface ChatTurnProcessPresentation {
   readonly turnStarted: boolean
   readonly turnClosed: boolean
   readonly hasExternalProcess: boolean
-  /** Like `hasExternalProcess`, but a reply from another Step counts only through its reasoning. */
-  readonly hasNonReplyProcess: boolean
+  /**
+   * A visible Assistant reply before the final answer, or without one, keeps
+   * surrounding step groups visible when every reply stays visible.
+   */
+  readonly hasIntermediateReply: boolean
   /** A visible input after process output prevents one disclosure from hiding its surrounding groups. */
   readonly hasInterleavedInput: boolean
 }

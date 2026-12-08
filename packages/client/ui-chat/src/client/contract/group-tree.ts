@@ -17,10 +17,13 @@ import type { ChatConversationViewNode } from './chat-nodes.ts'
  * `assistant-step` Node places its rows without one: its reasoning row joins
  * the step run and its reply row stands outside it.
  *
- * Whole-Turn folding also exempts reply rows: with the default Replies After
- * Collapse choice every `assistant-step` reply row stays visible, and with
- * Final answer only just the final answer's reply row does. Reasoning rows
- * stay in the folded process in both choices.
+ * Whole-Turn folding also accounts for Replies After Collapse: with the default
+ * All replies choice, every `assistant-step` reply stays visible, and a Turn
+ * that holds an intermediate reply (or a reply without a final answer) keeps
+ * its surrounding step groups open as individual disclosures rather than hiding
+ * them behind the Turn control. Single-reply Turns and Final answer only still
+ * fold process rows behind the Turn control; reasoning stays in the process in
+ * both choices.
  */
 export type ChatGroupTree = 'exchange' | 'input' | 'turn' | 'process'
 

@@ -1,3 +1,4 @@
+import { hasAssistantReplyContent } from '../contract/assistant-content.ts'
 import { isVisibleChatNode } from '../contract/chat-visibility.ts'
 import type { ChatNode } from '../contract/chat-nodes.ts'
 import type {
@@ -20,7 +21,7 @@ function samePresentation(
     && left.turnStarted === right.turnStarted
     && left.turnClosed === right.turnClosed
     && left.hasExternalProcess === right.hasExternalProcess
-    && left.hasNonReplyProcess === right.hasNonReplyProcess
+    && left.hasIntermediateReply === right.hasIntermediateReply
     && left.hasInterleavedInput === right.hasInterleavedInput)
 }
 
@@ -48,7 +49,7 @@ function derivePresentation(
   }
 
   let hasExternalProcess = false
-  let hasNonReplyProcess = false
+  let hasIntermediateReply = false
   let hasInterleavedInput = false
   for (const key of keys) {
     const node = nodes.get(key) as ChatNode | undefined
@@ -62,10 +63,8 @@ function derivePresentation(
       || (spec.answerAnchorSeq !== null && node.anchorSeq >= spec.answerAnchorSeq)) continue
     if (node.kind !== 'assistant-step' || spec.answerStep === null || node.data.step !== spec.answerStep) {
       hasExternalProcess = true
-      // When every reply stays visible, another Step's reply folds only its reasoning.
-      if (node.kind !== 'assistant-step'
-        || node.data.blocks.some(block => block.kind === 'reasoning' && block.text.trim() !== '')) {
-        hasNonReplyProcess = true
+      if (node.kind === 'assistant-step' && hasAssistantReplyContent(node.data.blocks)) {
+        hasIntermediateReply = true
       }
     }
   }
@@ -75,7 +74,7 @@ function derivePresentation(
     turnStarted: location.turn.start !== undefined,
     turnClosed: location.turn.status === 'closed',
     hasExternalProcess,
-    hasNonReplyProcess,
+    hasIntermediateReply,
     hasInterleavedInput,
   }
 }

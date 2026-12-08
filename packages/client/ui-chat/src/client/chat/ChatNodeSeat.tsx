@@ -53,6 +53,8 @@ export const ChatNodeSeat = memo(function ChatNodeSeat({
   cwd, openFile, inspectCall, inspectRequest, forkAt,
   loadImage, useStore, actions, renderSlot, t, useChatNodeBottom, deferCollapse, useGroupAction,
 }: ChatNodeSeatProps) {
+  const foldCompleted = usePresentation(policy => policy.foldCompletedTurns)
+  const keepReplies = usePresentation(policy => policy.foldedReplies === 'all')
   const bottom = useChatNodeBottom(nodeKey)
   const node = useChatNode(nodeKey)
   const routedNode = node as ChatNode | undefined
@@ -62,16 +64,15 @@ export const ChatNodeSeat = memo(function ChatNodeSeat({
   const storedOpen = useStore(state => processSpec !== undefined
     && turnProcessOpen(state, processSpec, bottom === true && deferCollapse))
   const liveProcess = processPresentation !== undefined && !processPresentation.turnClosed
-  const interleavedInput = processPresentation?.hasInterleavedInput === true
-  const alwaysOpen = liveProcess || interleavedInput || turnProcessAlwaysOpen(routedNode)
+  const interleaved = processPresentation?.hasInterleavedInput === true
+    || (keepReplies && processPresentation?.hasIntermediateReply === true)
+  const alwaysOpen = liveProcess || interleaved || turnProcessAlwaysOpen(routedNode)
   const processOpen = alwaysOpen || storedOpen
   const setOpen = useCallback((open: boolean) => {
     if (processSpec !== undefined && !alwaysOpen) {
       actions.setTurnProcessOpen(processSpec.turn, processSpec.answerStep ?? 0, open)
     }
   }, [actions, processSpec, alwaysOpen])
-  const foldCompleted = usePresentation(policy => policy.foldCompletedTurns)
-  const keepReplies = usePresentation(policy => policy.foldedReplies === 'all')
   // A loaded end makes a partial historical Turn eligible without its start.
   const processWindowReady = processSpec !== undefined
     && processPresentation !== undefined
@@ -99,20 +100,17 @@ export const ChatNodeSeat = memo(function ChatNodeSeat({
   const ownsDisclosure = routedNode?.kind === 'turn-process' || processAnswer || replyRow
   const foldable = processWindowReady
     && (liveProcess || processMember || ownsDisclosure)
-  const turnProcess = useMemo(() => processSpec === undefined
-    ? undefined
-    : {
+  const hasExternalProcess = processPresentation?.hasExternalProcess === true
+  const turnProcess = useMemo(() => {
+    if (processSpec === undefined) return undefined
+    return {
       spec: processSpec,
       foldable,
-      hasContent: !interleavedInput && (processSpec.inlineReasoning || (keepReplies
-        ? processPresentation?.hasNonReplyProcess === true
-        : processPresentation?.hasExternalProcess === true)),
+      hasContent: !interleaved && (processSpec.inlineReasoning || hasExternalProcess),
       open: processOpen,
       setOpen,
-    }, [
-    foldable, interleavedInput, keepReplies, processOpen, processSpec,
-    processPresentation?.hasExternalProcess, processPresentation?.hasNonReplyProcess, setOpen,
-  ])
+    }
+  }, [foldable, hasExternalProcess, interleaved, processOpen, processSpec, setOpen])
   const controllerInactive = routedNode?.kind === 'turn-process'
     && foldCompleted && !foldable
   const processHidden = controllerInactive || (foldable && processMember && !processOpen)

@@ -2859,7 +2859,7 @@ describe('ChatView', () => {
     expect(branchButtons.map(button => button.getAttribute('aria-disabled'))).toEqual([null, null])
   })
 
-  it('keeps every Assistant reply visible while the whole Turn folds its process', () => {
+  it('keeps surrounding step-group headers visible for intermediate replies while folding single-reply Turns', () => {
     const progress = {
       ...assistant(2, 'stage reply', 1, 1),
       blocks: [
@@ -2867,43 +2867,123 @@ describe('ChatView', () => {
         { kind: 'text' as const, text: 'stage reply' },
       ],
     }
-    const h = makeHarness({
-      nodes: [
-        user(1, 'question'),
-        progress,
-        toolResult(3, 'a'),
-        assistant(4, 'final answer', 1, 2),
-        user(5, 'next question'),
-        assistant(6, 'reply before the last step', 2, 1),
-        toolResult(7, 'b'),
-        reasoningAssistant(8, 'closing thought', 2, 2),
-        user(10, 'third question'),
-        assistant(11, 'first notice reply', 3, 1),
-        assistant(12, 'second notice reply', 3, 2),
-      ],
-      turnEnds: new Map([[1, 5], [2, 9], [3, 13]]),
-    })
+    const nodes = [
+      userInTurn(1, 'question', 1),
+      progress,
+      { ...toolResult(3, 'a'), turn: 1 },
+      assistant(4, 'final answer', 1, 2),
+      userInTurn(6, 'next question', 2),
+      assistant(7, 'reply before the last step', 2, 1),
+      { ...toolResult(8, 'b'), turn: 2 },
+      reasoningAssistant(9, 'closing thought', 2, 2),
+      userInTurn(11, 'third question', 3),
+      assistant(12, 'first notice reply', 3, 1),
+      assistant(13, 'second notice reply', 3, 2),
+      userInTurn(15, 'fourth question', 4),
+      reasoningAssistant(16, 'single turn thought', 4, 1),
+      { ...toolResult(17, 'c'), turn: 4 },
+      assistant(18, 'single final answer', 4, 2),
+    ]
+    const builder = new ChatSnapshotBuilder()
+    const groups = new ConversationGroupStore<ProcessGroupData>()
+    const state = new ProcessState()
+    const chat = installGroupedSnapshot(builder, state, groups, chatSnapshotFixture({
+      nodes,
+      turnEnds: new Map([[1, 5], [2, 10], [3, 14], [4, 19]]),
+    }))
+    const h = makeHarness({ chat })
+    h.setGrouped(groups)
     const view = render(<h.ChatView {...h.props} />)
     const visible = (text: string) => view.getByText(text).closest('[hidden]') === null
+    const groupRoots = [...view.container.querySelectorAll<HTMLElement>('[data-chat-group-key]')]
+    const [first, second, third, fourth] = view.container.querySelectorAll<HTMLButtonElement>('[data-turn-process]')
 
+    // Turns 1 and 2 have intermediate replies, so their group headers stay visible and collapsed in place.
+    expect(groupRoots).toHaveLength(4)
+    expect(groupRoots.slice(0, 3).map(root => root.closest('[hidden]'))).toEqual([null, null, null])
+    expect(groupRoots[3]?.getAttribute('hidden')).toBe('until-found')
+    expect(first?.disabled).toBe(true)
+    expect(second?.disabled).toBe(true)
+    expect(third?.disabled).toBe(true)
+    expect(fourth?.getAttribute('aria-expanded')).toBe('false')
     expect(visible('stage reply')).toBe(true)
     expect(visible('final answer')).toBe(true)
     expect(visible('reply before the last step')).toBe(true)
     expect(visible('first notice reply')).toBe(true)
+    expect(visible('single final answer')).toBe(true)
     expect(visible('inspect the repository')).toBe(false)
     expect(visible('closing thought')).toBe(false)
-    const members = [...view.container.querySelectorAll<HTMLElement>('[data-turn-process-member]')]
-    expect(members.map(member => member.dataset.chatFlowKind)).toEqual(['tool-call', 'tool-call', 'assistant-step'])
-    expect(members.every(member => member.getAttribute('hidden') === 'until-found')).toBe(true)
-    const [first, second, third] = view.container.querySelectorAll<HTMLButtonElement>('[data-turn-process]')
-    expect(first?.getAttribute('aria-expanded')).toBe('false')
-    expect(second?.getAttribute('aria-expanded')).toBe('false')
-    // Replies alone leave nothing to fold.
-    expect(third?.disabled).toBe(true)
+    expect(visible('single turn thought')).toBe(false)
 
-    fireEvent.click(first!)
+    // Opening one group header reveals only that segment's members.
+    fireEvent.click(groupRoots[0]!.querySelector<HTMLButtonElement>('[data-process-activity]')!)
     expect(visible('inspect the repository')).toBe(true)
+    expect(visible('closing thought')).toBe(false)
+
+    // Single-reply Turn still expands via its whole-Turn control.
+    fireEvent.click(fourth!)
+    expect(fourth?.getAttribute('aria-expanded')).toBe('true')
+    expect(groupRoots[3]?.getAttribute('hidden')).toBeNull()
   })
+
+  it.each(['compact', 'standard', 'detailed'] as const)(
+    'preserves intermediate-reply process groups in %s mode and folds them under Final answer only', (mode) => {
+      const nodes = [
+        userInTurn(1, 'question', 1),
+        reasoningAssistant(2, 'first analysis', 1, 1),
+        assistant(3, 'first progress', 1, 2),
+        { ...toolResult(4, 'a'), turn: 1 },
+        assistant(5, 'final answer', 1, 3),
+      ]
+      const builder = new ChatSnapshotBuilder()
+      const groups = new ConversationGroupStore<ProcessGroupData>()
+      const state = new ProcessState()
+      const project = (closed: boolean) => installGroupedSnapshot(builder, state, groups, chatSnapshotFixture({
+        nodes,
+        turnTimings: new Map([[1, { startTime: 0 }]]),
+        turnEnds: new Map(closed ? [[1, 6]] : []),
+      }))
+      const h = makeHarness({ chat: project(false) }, { running: true })
+      h.setGrouped(groups)
+      h.setTranscriptView(mode)
+      const view = render(<h.ChatView {...h.props} />)
+      const roots = [...view.container.querySelectorAll<HTMLElement>('[data-chat-group-key]')]
+      const headers = roots.map(root => root.querySelector<HTMLButtonElement>('[data-process-activity]')!)
+      expect(roots).toHaveLength(2)
+
+      act(() => { h.set({ chat: project(true), running: false }) })
+
+      expect(roots.map(root => root.closest('[hidden]'))).toEqual([null, null])
+      expect(turnProcessControl(view.container)?.disabled).toBe(true)
+      const visibleOrder = (): HTMLElement[] => [...view.container.querySelectorAll<HTMLElement>(
+        '[data-chat-group-key], [data-chat-group-part="response"]',
+      )].filter(row => row.closest('[hidden]') === null)
+      const expectedOrder = [
+        roots[0], view.getByText('first progress').closest('[data-chat-flow-kind]'),
+        roots[1], view.getByText('final answer').closest('[data-chat-flow-kind]'),
+      ]
+      expect(visibleOrder()).toEqual(expectedOrder)
+      expect(headers.map(header => header.getAttribute('aria-expanded'))).toEqual(['false', 'false'])
+      expect(roots[1]!.querySelector('[data-step-process-body]')?.hasAttribute('hidden')).toBe(true)
+
+      fireEvent.click(headers[1]!)
+      expect(headers.map(header => header.getAttribute('aria-expanded'))).toEqual(['false', 'true'])
+      expect(roots[1]!.querySelector('[data-step-process-body]')?.hasAttribute('hidden')).toBe(false)
+      expect(roots[1]!.querySelector('[data-turn-process-member]')?.hasAttribute('hidden')).toBe(false)
+
+      headers[1]!.blur()
+      act(() => { h.setFoldedReplies('final') })
+      expect(turnProcessControl(view.container)?.getAttribute('aria-expanded')).toBe('false')
+      expect(roots.map(root => root.getAttribute('hidden'))).toEqual(['until-found', 'until-found'])
+      expect(view.getByText('first progress').closest('[hidden]')).not.toBeNull()
+      expect(view.getByText('final answer').closest('[hidden]')).toBeNull()
+
+      act(() => { h.setFoldedReplies('all') })
+      expect(turnProcessControl(view.container)?.disabled).toBe(true)
+      expect(visibleOrder()).toEqual(expectedOrder)
+      expect(headers.map(header => header.getAttribute('aria-expanded'))).toEqual(['false', 'false'])
+    },
+  )
 
   it('switches between keeping every reply and only the final answer without remounting rows', () => {
     const h = makeHarness({
@@ -2939,7 +3019,7 @@ describe('ChatView', () => {
     expect(notice.getAttribute('hidden')).toBeNull()
   })
 
-  it('folds Think and Tool rows around visible replies without unmounting them', () => {
+  it('folds intermediate replies and Tool rows under Final answer only without unmounting them', () => {
     const first = {
       ...assistant(2, 'earlier reply', 1, 1),
       blocks: [
@@ -2959,42 +3039,43 @@ describe('ChatView', () => {
       turnTimings: new Map([[1, { startTime: 1_000, endTime: 5_000 }]]),
       turnEnds: new Map([[1, 6]]),
     })
+    h.setFoldedReplies('final')
     const view = render(<h.ChatView {...h.props} />)
     const toggle = view.getByRole('button', { name: '已完成，用时 4秒' })
     expect(toggle.getAttribute('aria-expanded')).toBe('false')
     expect(toggle.getAttribute('data-turn-process-tool-calls')).toBe('1')
     expect(toggle.getAttribute('data-turn-process-messages')).toBe('1')
     expect(toggle.getAttribute('data-turn-process-subagents')).toBe('1')
-    const reasoning = () => view.getByText('inspect the repository').closest('[hidden]')
     const members = [...view.container.querySelectorAll<HTMLElement>('[data-turn-process-member]')]
-    expect(members).toHaveLength(2)
-    expect(members.map(member => member.getAttribute('hidden'))).toEqual(['until-found', 'until-found'])
-    expect(members[0]?.textContent).toContain('bash:a')
-    expect(members[1]?.textContent).toContain('subagent:b')
-    expect(view.getByText('earlier reply').closest('[hidden]')).toBeNull()
+    expect(members).toHaveLength(3)
+    expect(members.map(member => member.getAttribute('hidden'))).toEqual(['until-found', 'until-found', 'until-found'])
+    expect(members[0]?.textContent).toContain('earlier reply')
+    expect(members[1]?.textContent).toContain('bash:a')
+    expect(members[2]?.textContent).toContain('subagent:b')
     expect(view.getByText('final answer').closest('[hidden]')).toBeNull()
-    expect(reasoning()).not.toBeNull()
 
     fireEvent.click(toggle)
     expect(toggle.getAttribute('aria-expanded')).toBe('true')
-    expect(members.map(member => member.getAttribute('hidden'))).toEqual([null, null])
-    expect(reasoning()).toBeNull()
+    expect(members.map(member => member.getAttribute('hidden'))).toEqual([null, null, null])
 
     fireEvent.click(toggle)
-    expect(members.map(member => member.getAttribute('hidden'))).toEqual(['until-found', 'until-found'])
-    fireEvent(members[0]!, new Event('beforematch'))
+    expect(members.map(member => member.getAttribute('hidden'))).toEqual(['until-found', 'until-found', 'until-found'])
+    fireEvent(members[1]!, new Event('beforematch'))
     expect(toggle.getAttribute('aria-expanded')).toBe('true')
-    expect(members.map(member => member.getAttribute('hidden'))).toEqual([null, null])
+    expect(members.map(member => member.getAttribute('hidden'))).toEqual([null, null, null])
 
     act(() => { h.set({ nodes: [user(1, 'question'), first] }) })
     expect(view.getByRole('button', { name: '已完成，用时 4秒' }).getAttribute('aria-expanded')).toBe('false')
-    expect(view.getByText('earlier reply').closest('[hidden]')).toBeNull()
     act(() => { h.set({
       nodes: [user(1, 'question'), first, toolResult(3, 'a'), toolResult(4, 'b', 'subagent'), second],
     }) })
     const renewedToggle = view.getByRole('button', { name: '已完成，用时 4秒' })
     expect(renewedToggle.getAttribute('aria-expanded')).toBe('true')
-    expect(reasoning()).toBeNull()
+
+    act(() => { h.setFoldedReplies('all') })
+    expect(turnProcessControl(view.container)?.disabled).toBe(true)
+    expect(view.getByText('earlier reply').closest('[hidden]')).toBeNull()
+    expect(view.getByText('final answer').closest('[hidden]')).toBeNull()
   })
 
   it('folds injected Context with the visible Turn process and reveals it on expansion', () => {
@@ -3232,7 +3313,7 @@ describe('ChatView', () => {
 
   it('folds a question reply with the surrounding process and reveals it on expansion', () => {
     const base = chatSnapshotFixture({
-      nodes: [user(1, 'question'), assistant(2, 'inspect', 1, 1), assistant(4, 'final answer', 1, 2)],
+      nodes: [user(1, 'question'), reasoningAssistant(2, 'inspect', 1, 1), assistant(4, 'final answer', 1, 2)],
       turnEnds: new Map([[1, 5]]),
       turnTimings: new Map([[1, { startTime: 0, endTime: 5_000 }]]),
     })
