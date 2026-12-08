@@ -135,6 +135,7 @@
 
 .crumbSep {
   /* figma: "/" separators are 14px caption gray (75:7903), one tint lighter than crumb text. */
+  flex: none;
   color: var(--dsw-alias-label-caption);
   font-size: 14px;
   line-height: 20px;
@@ -142,6 +143,7 @@
 
 .crumb {
   display: inline-block;
+  min-width: 0;
   max-width: 220px;
   overflow: hidden;
   padding: 4px 8px;
@@ -163,6 +165,7 @@
 }
 
 .crumbCurrent {
+  max-width: none;
   font-weight: 500;
   color: var(--dsw-alias-label-primary);
   cursor: default;

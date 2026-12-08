@@ -166,18 +166,22 @@ export function ConversationSessionHeader({
                   // base.css) and leave the title inert for dragging too.
                   const title = last
                     ? (
-                      <span className={clsx(css.crumb, css.crumbCurrent)}>
-                        {summary.displayTitle}
-                      </span>
+                      <Tooltip label={summary.displayTitle} side="bottom" delayMs={300} portal onlyWhenClipped>
+                        <span className={clsx(css.crumb, css.crumbCurrent)}>
+                          {summary.displayTitle}
+                        </span>
+                      </Tooltip>
                     )
                     : (
-                      <button
-                        type="button"
-                        className={css.crumb}
-                        onClick={() => { open(summary.id) }}
-                      >
-                        {summary.displayTitle}
-                      </button>
+                      <Tooltip label={summary.displayTitle} side="bottom" delayMs={300} portal onlyWhenClipped>
+                        <button
+                          type="button"
+                          className={css.crumb}
+                          onClick={() => { open(summary.id) }}
+                        >
+                          {summary.displayTitle}
+                        </button>
+                      </Tooltip>
                     )
                   const lineage = last || summary.subagent
                   const lineageOwner = {
