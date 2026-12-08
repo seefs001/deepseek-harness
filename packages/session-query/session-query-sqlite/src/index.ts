@@ -529,8 +529,16 @@ export class SqliteSessionQueryEngine extends SessionQueryEngine {
           const afterSnapshots = await persistence.list(listOptions)
           assertNotAborted(signal)
           const after = materializePersistenceSnapshots(afterSnapshots)
-          if (!samePersistenceSnapshots(persisted, after)) continue
+          if (!samePersistenceSnapshots(persisted, after, initiallyLive)) continue
           if (this._persistenceBinding !== persistenceBinding) continue
+          // Live sessions are observed authoritatively in memory below; refresh
+          // their durable presence metadata from the post-scan snapshot so
+          // concurrent live writes during a cold scan do not fail stability.
+          for (const id of initiallyLive) {
+            const current = after.get(id)
+            if (current === undefined) persisted.delete(id)
+            else persisted.set(id, current)
+          }
         } catch (error: unknown) {
           if (isAbort(error) || signal?.aborted) {
             throw new SessionQueryError('session-search aborted', 'SESSION_QUERY_ABORTED', {
@@ -912,9 +920,12 @@ function materializePersistenceSnapshots(
 function samePersistenceSnapshots(
   before: ReadonlyMap<SessionId, ObservedPersistedSession>,
   after: ReadonlyMap<SessionId, ObservedPersistedSession>,
+  liveIds: ReadonlySet<SessionId>,
 ): boolean {
-  if (before.size !== after.size) return false
+  let beforeCount = 0
   for (const [id, first] of before) {
+    if (liveIds.has(id)) continue
+    beforeCount += 1
     const second = after.get(id)
     if (
       second === undefined
@@ -922,7 +933,11 @@ function samePersistenceSnapshots(
       || !sameHeader(first.header, second.header)
     ) return false
   }
-  return true
+  let afterCount = 0
+  for (const id of after.keys()) {
+    if (!liveIds.has(id)) afterCount += 1
+  }
+  return beforeCount === afterCount
 }
 
 function sameSessionIds(
