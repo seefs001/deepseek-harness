@@ -324,15 +324,16 @@ describe('sidebar global panels', () => {
 describe('sidebar launcher pins', () => {
   const PINS_KEY = 'dsh.slot.manual-order.sidebar.panellist.v1'
 
-  it('ignores stored unpinned panels and shows all registered launchers', async () => {
+  it('hides stored unpinned panels while actions are mounted, and keeps Plugins', async () => {
     localStorage.setItem(PINS_KEY, JSON.stringify({ unpinned: [ALPHA, BETA, PLUGINS, 'removed-plugin'] }))
     const { runtime, locale, view } = await bench()
     await mountPanels(runtime, locale)
+    await mountProbeActions(runtime)
     const navigation = await view.findByRole('navigation', { name: 'Global panels' })
-    expect(within(navigation).getAllByRole('button').map(row => row.textContent)).toEqual(['Beta panel', 'Alpha panel'])
+    expect(within(navigation).getAllByRole('button').map(row => row.textContent)).toEqual(['More'])
     await mountPanel(runtime, { id: PLUGINS, heading: 'Plugins content', label: 'Plugins', order: 0 })
     await waitFor(() => {
-      expect(within(navigation).getAllByRole('button').map(row => row.textContent)).toEqual(['Plugins', 'Beta panel', 'Alpha panel'])
+      expect(within(navigation).getAllByRole('button').map(row => row.textContent)).toEqual(['Plugins', 'More'])
     })
     expect(runtime.slots.entries('main').map(entry => entry.options.key)).toEqual(['conversation', ALPHA, BETA, PLUGINS])
   })
@@ -341,8 +342,11 @@ describe('sidebar launcher pins', () => {
     localStorage.setItem(PINS_KEY, JSON.stringify({ unpinned: [ALPHA, 1] }))
     const { runtime, locale, view } = await bench()
     await mountPanels(runtime, locale)
+    await mountProbeActions(runtime)
     const navigation = await view.findByRole('navigation', { name: 'Global panels' })
-    expect(within(navigation).getAllByRole('button').map(row => row.textContent)).toEqual(['Beta panel', 'Alpha panel'])
+    expect(within(navigation).getAllByRole('button').map(row => row.getAttribute('aria-label'))
+      .filter(label => !label?.startsWith('Unpin ')))
+      .toEqual(['Beta panel', 'Alpha panel', 'More'])
   })
 
   it('shows More and hides unpinned rows only while the actions list has registrations', async () => {
@@ -380,7 +384,7 @@ describe('sidebar launcher pins', () => {
       .toEqual(['Open Beta panel', 'Unpin Beta panel', 'Open Alpha panel', 'Unpin Alpha panel', 'Dismiss'])
 
     fireEvent.click(menu.getByRole('menuitem', { name: 'Unpin Alpha panel' }))
-    expect(localStorage.getItem(PINS_KEY)).toBeNull()
+    expect(JSON.parse(localStorage.getItem(PINS_KEY) ?? 'null')).toEqual({ unpinned: [ALPHA] })
     await waitFor(() => { expect(within(navigation).queryByRole('button', { name: 'Alpha panel' })).toBeNull() })
     expect(menu.getByRole('menuitem', { name: 'Pin Alpha panel' })).toBeTruthy()
     fireEvent.click(menu.getByRole('menuitem', { name: 'Open Alpha panel' }))
