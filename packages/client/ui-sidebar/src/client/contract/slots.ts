@@ -61,6 +61,12 @@ declare module '@deepseek-ai/dsh-client-ui-slots/client' {
     /** Rows of the panel list's More menu; the sidebar shows More only while this list has registrations. */
     'sidebar.panellist.actions': { kind: 'list'; scope: 'root'; owner: SidebarPanelActionsOwnerProps }
     /**
+     * Non-session sections rendered inside the sidebar scroll viewport between
+     * global panel navigation and `sidebar.workspaces`, in ascending `order`.
+     * Declared by this package's `sidebar` entry; occupants render nothing when empty.
+     */
+    'sidebar.sections': { kind: 'list'; scope: 'root'; owner: SidebarSectionEntryOwnerProps }
+    /**
      * The workspace/session browsing region: section header, search, the
      * grouped/flat session list, and every workspace dialog. Declared by this
      * package's 'sidebar' entry (declaring is claiming); ui-workspace
@@ -168,6 +174,12 @@ export interface SidebarPanelActionsOwnerProps {
   readonly onDismiss: () => void
 }
 
+/** Owner share of a section entry rendered in `sidebar.sections`. */
+export interface SidebarSectionEntryOwnerProps {
+  /** Whether the sidebar renders wide content (false = 56px rail). */
+  readonly wide: boolean
+}
+
 /**
  * Owner share of the browser hole — the only facts crossing the shell/region
  * boundary. Business data and actions arrive through the region's own inject.
@@ -258,6 +270,14 @@ export type SidebarRootInjected = {
   }
 }
 
+/** Reactive occupancy share for `sidebar.sections`. */
+export type SidebarSectionsInjected = {
+  hooks: {
+    /** Whether `sidebar.sections` has registrations. */
+    sectionEntries: ObservableSnapshot<boolean>
+  }
+}
+
 /**
  * Full component props: layout owner state/actions plus the declared holes'
  * render shares, this package's injected callbacks, and the standard locale
@@ -270,9 +290,10 @@ export type SidebarRootComponentProps =
     | 'sidebar.brand.name'
     | 'sidebar.toggle.badge'
     | 'sidebar.panellist.actions'
+    | 'sidebar.sections'
     | 'sidebar.workspaces'
     | 'sidebar.settings'
     | 'sidebar.footer.action'
     | 'sidebar.session.action'
   >
-  & PropsRenderFactories & InjectFace<SidebarRootInjected> & PropsLocale<'sidebar'>
+  & PropsRenderFactories & InjectFace<SidebarRootInjected> & Partial<InjectFace<SidebarSectionsInjected>> & PropsLocale<'sidebar'>

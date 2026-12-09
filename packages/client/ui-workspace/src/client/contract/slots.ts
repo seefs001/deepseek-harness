@@ -141,6 +141,16 @@ export interface SessionRowTrailingOwnerProps {
   readonly sessionId: SessionId
 }
 
+/** Owner share of extra rows rendered inside an expanded Workspace group after its Session rows. */
+export interface WorkspaceExtraRowsOwnerProps {
+  /** Workspace the expanded group represents. */
+  readonly workspaceId: WorkspaceId
+  /** Absolute host path of the Workspace. */
+  readonly path: string
+  /** Whether the sidebar renders wide content. */
+  readonly wide: boolean
+}
+
 declare module '@deepseek-ai/dsh-client-ui-slots/client' {
   interface SlotMap {
     /** Directory-flow hole under the conversation empty-state picker (declared by the WorkspacePicker entry). */
@@ -228,6 +238,12 @@ declare module '@deepseek-ai/dsh-client-ui-slots/client' {
      * contribute the action to the menu list as well for touch access.
      */
     'sidebar.workspaces.session.row.action': { kind: 'list'; scope: 'root'; owner: SessionRowOwnerProps }
+    /**
+     * Extra rows rendered inside an expanded Workspace group after its Session
+     * rows and overflow toggle, in ascending `order`. Occupants render nothing
+     * when they have no rows for the Workspace.
+     */
+    'sidebar.workspace.extra.rows': { kind: 'list'; scope: 'root'; owner: WorkspaceExtraRowsOwnerProps }
   }
 
   interface SlotFactoryMap {
@@ -545,6 +561,7 @@ export type WorkspaceBrowserProps =
     | 'sidebar.session.row.trailing'
     | 'sidebar.session.row.leading'
     | 'sidebar.session.row.hover'
+    | 'sidebar.workspace.extra.rows'
   >
   & PropsStore<WorkspaceViewStoreHandle>
   & Omit<WorkspaceBrowserInjected, 'hooks'>

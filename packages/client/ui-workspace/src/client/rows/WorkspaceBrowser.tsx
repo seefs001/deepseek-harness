@@ -269,6 +269,7 @@ type SessionTreeProps = Pick<
   | 'sidebar.session.row.trailing'
   | 'sidebar.session.row.leading'
   | 'sidebar.session.row.hover'
+  | 'sidebar.workspace.extra.rows'
 > & {
   shortcuts: readonly import('@deepseek-ai/dsh-client-shortcuts/client').ShortcutCatalogEntry[]
   /** Always-mounted Session list snapshot. */
@@ -753,6 +754,8 @@ const SessionTree = memo(function SessionTree({
               : t('sessions.expand', { n: visible.hiddenCount })}
           </button>
         )}
+        {workspaceId !== undefined && group.cwd !== undefined && group.expanded
+          && renderSlot('sidebar.workspace.extra.rows', { workspaceId, path: group.cwd, wide: true })}
       </div>
     )
   }

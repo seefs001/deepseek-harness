@@ -37,6 +37,8 @@ import css from './SidebarRoot.module.css'
 
 /** Wide-content unmount delay; matches the 150ms wide-content fade-out. */
 const COLLAPSE_SETTLE_MS = 150
+/** Fallback selector when a direct component mount omits the optional `sidebar.sections` occupancy hook. */
+const noSections: NonNullable<SidebarRootComponentProps['useSectionEntries']> = selector => selector(false)
 
 /** Format complete-build metadata for the local brand badge. */
 function localBuildVersion(): string | undefined {
@@ -143,6 +145,7 @@ export function SidebarRoot({
   usePanels,
   useEntryPins,
   useEntryActions,
+  useSectionEntries = noSections,
   useShortcuts,
   usePanelInfo,
   t,
@@ -153,6 +156,7 @@ export function SidebarRoot({
   const unpinned = useEntryPins(ids => ids)
   const activePanelId = usePanelInfo(info => info.activePanelId)
   const hasEntryActions = useEntryActions(registered => registered)
+  const hasSections = useSectionEntries(registered => registered)
   const shortcut = useShortcuts(rows => rows.find(row => row.id === 'sidebar.left.toggle'))
   const newShortcut = useShortcuts(rows => rows.find(row => row.id === 'session.new'))
   // A page whose access snapshot excludes starting a Session offers no New Session affordance.
@@ -220,6 +224,10 @@ export function SidebarRoot({
   const expandSidebar = useCallback(() => {
     if (expandStateRef.current.collapsed) expandStateRef.current.toggleSidebar()
   }, [])
+  const sectionsRegion = useMemo(
+    () => (hasSections ? renderSlot('sidebar.sections', { wide }) : null),
+    [hasSections, renderSlot, wide],
+  )
   const workspacesRegion = useMemo(() => renderSlot('sidebar.workspaces', {
     wide,
     expandSidebar,
@@ -432,6 +440,7 @@ export function SidebarRoot({
               )}
             </nav>
           )}
+          {sectionsRegion}
           <div className={css.regionArea}>
             {workspacesRegion}
           </div>
