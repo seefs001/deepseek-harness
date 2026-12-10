@@ -668,7 +668,37 @@ export class ApiSessionAgentController {
     if (gateway !== undefined && gateway.getPendingRemoteEvents().some(event => String(event.agentId) === sessionId)) {
       return false
     }
+    if (this.hasActiveSubagentDescendant(sessionId)) return false
     return true
+  }
+
+  /** Whether any live subagent descendant of `sessionId` is still running or holds queued work. */
+  private hasActiveSubagentDescendant(sessionId: SessionId): boolean {
+    const liveSessions = this.ctx.sessions.list()
+    const parentById = new Map<SessionId, SessionId>()
+    for (const session of liveSessions) {
+      if (session.header.origin === 'subagent' && session.header.parentSession !== undefined) {
+        parentById.set(session.id, session.header.parentSession)
+      }
+    }
+    if (parentById.size === 0) return false
+    for (const session of liveSessions) {
+      if (!parentById.has(session.id)) continue
+      const childAgent = this.ctx.agents.get(session.id)
+      if (childAgent === undefined) continue
+      const childInbox: Agent['inbox'] | undefined = (childAgent as { readonly inbox?: Agent['inbox'] }).inbox
+      const childActive = childAgent.status !== 'idle'
+        || (childInbox !== undefined && (childInbox.nextTurn.length > 0 || childInbox.nextStep.length > 0))
+      if (!childActive) continue
+      let cursor: SessionId | undefined = parentById.get(session.id)
+      const seen = new Set<SessionId>([session.id])
+      while (cursor !== undefined && !seen.has(cursor)) {
+        if (cursor === sessionId) return true
+        seen.add(cursor)
+        cursor = parentById.get(cursor)
+      }
+    }
+    return false
   }
 
   private reapEntry(sessionId: SessionId, entry: TrackedAgent): void {

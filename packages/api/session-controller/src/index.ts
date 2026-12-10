@@ -200,6 +200,15 @@ export class SessionController extends TypertRemoteService {
   }
 
   /**
+   * Whether the idle reaper is currently returning this Session to cold persisted state.
+   * @param sessionId - Session identity whose disposal is being observed.
+   * @returns true while an idle-reap disposal is in progress for `sessionId`.
+   */
+  isReapingToCold(sessionId: SessionId): boolean {
+    return this.agents.isReapingToCold(sessionId)
+  }
+
+  /**
    * Resolve or resume one ordinary Session for another Host API domain.
    * @param sessionId - Session identity whose Agent owns the operation.
    * @returns the live Agent or the stable Session-domain failure.
