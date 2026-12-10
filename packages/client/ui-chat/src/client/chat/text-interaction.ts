@@ -244,7 +244,7 @@ export function useTextInteraction(
     }
     document.addEventListener('selectionchange', updateSelection)
     document.addEventListener('pointerdown', pointerDown, true)
-    document.addEventListener('pointerup', pointerUp)
+    document.addEventListener('pointerup', pointerUp, true)
     document.addEventListener('pointercancel', cancel)
     document.addEventListener('keydown', keyDown)
     document.addEventListener('keyup', keyUp)
@@ -255,7 +255,7 @@ export function useTextInteraction(
     return () => {
       document.removeEventListener('selectionchange', updateSelection)
       document.removeEventListener('pointerdown', pointerDown, true)
-      document.removeEventListener('pointerup', pointerUp)
+      document.removeEventListener('pointerup', pointerUp, true)
       document.removeEventListener('pointercancel', cancel)
       document.removeEventListener('keydown', keyDown)
       document.removeEventListener('keyup', keyUp)
@@ -283,8 +283,24 @@ export function useTextInteraction(
     resize.observe(surface)
     const composer = composerSeat(root)
     if (composer !== null) resize.observe(composer)
+    const rowSelector = '[data-chat-flow-key], [data-chat-group-key], [data-chat-running]'
+    const affectsTarget = (node: Node): boolean => {
+      if (surface.contains(node)) return false
+      const source = target.current?.source
+      if (source === undefined) return false
+      if (source.contains(node) || node.contains(source)) return true
+      const sourceRow = source.closest<HTMLElement>(rowSelector)
+      if (sourceRow === null) return true
+      const element = node.nodeType === Node.ELEMENT_NODE ? node as Element : node.parentElement
+      const targetRow = element?.closest<HTMLElement>(rowSelector) ?? null
+      if (targetRow !== null && targetRow !== sourceRow
+        && (sourceRow.compareDocumentPosition(targetRow) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0) {
+        return false
+      }
+      return true
+    }
     const mutations = new MutationObserver((records) => {
-      if (records.some(record => !surface.contains(record.target))) schedule()
+      if (records.some(record => affectsTarget(record.target))) schedule()
     })
     mutations.observe(root, { childList: true, subtree: true, characterData: true, attributes: true })
     return () => {

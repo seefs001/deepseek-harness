@@ -102,11 +102,15 @@ export function useChatScroll(input: ChatScrollInput): ChatScrollState {
       || current.order.length !== previous.order.length || current.running !== previous.running
       || current.steeringId !== previous.steeringId || current.submissionId !== previous.submissionId
     if (tipChanged && reading.followingTail) {
+      if (viewport.interactionHeld()) {
+        navigation.reconcile()
+        return
+      }
       navigation.cancel()
       if (current.deferCompletedTurns && reading.followInputFold(false)) return
       reading.followTail()
     } else navigation.reconcile()
-  }, [reading, navigation])
+  }, [viewport, reading, navigation])
 
   useLayoutEffect(() => {
     const disconnectViewport = viewport.connect({
@@ -125,6 +129,7 @@ export function useChatScroll(input: ChatScrollInput): ChatScrollState {
         if (content.current.opened) navigation.requestHistoryCheck()
       },
       intent: () => { cancelPendingFollow(); reading.interruptFollow() },
+      contextMenu: () => { cancelPendingFollow(); reading.pauseFollowing() },
       resize: () => {
         if (!content.current.opened) return
         navigation.requestHistoryCheck()

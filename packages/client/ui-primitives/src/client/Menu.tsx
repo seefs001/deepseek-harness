@@ -365,7 +365,9 @@ export function Menu({ open, anchor, items = [], children, submenuBackLabel, sel
       dismissed = true
       close.current()
     }
-    const observer = new MutationObserver(check)
+    const observer = new MutationObserver((records) => {
+      if (records.some(record => record.type === 'attributes' || record.removedNodes.length > 0)) check()
+    })
     observer.observe(element.ownerDocument.documentElement, {
       subtree: true, childList: true, attributes: true, attributeFilter: ['inert', 'hidden'],
     })

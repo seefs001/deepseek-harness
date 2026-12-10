@@ -26,6 +26,8 @@ interface ViewportEvents {
   interact: () => void
   /** Any reading gesture, before paging ownership is consulted. */
   intent?: () => void
+  /** Context menu opened on transcript content outside the composer. */
+  contextMenu?: () => void
   /** Recheck a prepared history page after an input or transition settles. */
   history?: () => void
 }
@@ -88,6 +90,8 @@ export class ChatViewport {
   private historyScrolling = new Set<EventTarget>()
   private historyPointer = false
   private historyTouch = false
+  private transcriptPointer = false
+  private transcriptTouch = false
   /** Rows measured before an instant close; see {@link ChatViewport.keepAboveClosing}. */
   private closing: ClosingLayout | null = null
   /** Discards a closing measurement that no size observation consumed by the end of its frame. */
@@ -125,9 +129,11 @@ export class ChatViewport {
     scroller.addEventListener('scroll', this.onHistoryScroll, { passive: true, capture: true })
     scroller.addEventListener('pointerdown', this.onHistoryPointerDown, { passive: true, capture: true })
     scroller.addEventListener('touchstart', this.onHistoryTouch, { passive: true, capture: true })
+    scroller.addEventListener('contextmenu', this.onContextMenu, { passive: true, capture: true })
     for (const type of ['pointerup', 'pointercancel', 'touchend', 'touchcancel', 'transitionend', 'transitioncancel']) {
       scroller.ownerDocument.addEventListener(type, this.onHistoryRelease, true)
     }
+    scroller.ownerDocument.defaultView?.addEventListener('blur', this.onWindowBlur)
     scroller.addEventListener('scroll', this.onScroll, { passive: true })
     scroller.addEventListener('scrollend', this.onScrollEnd, { passive: true, capture: true })
     for (const type of READING_INTENTS) scroller.addEventListener(type, this.onIntent, { passive: true, capture: true })
@@ -161,13 +167,17 @@ export class ChatViewport {
     scroller?.removeEventListener('scroll', this.onHistoryScroll, true)
     scroller?.removeEventListener('pointerdown', this.onHistoryPointerDown, true)
     scroller?.removeEventListener('touchstart', this.onHistoryTouch, true)
+    scroller?.removeEventListener('contextmenu', this.onContextMenu, true)
     for (const type of ['pointerup', 'pointercancel', 'touchend', 'touchcancel', 'transitionend', 'transitioncancel']) {
       scroller?.ownerDocument.removeEventListener(type, this.onHistoryRelease, true)
     }
+    scroller?.ownerDocument.defaultView?.removeEventListener('blur', this.onWindowBlur)
     this.historyHeight = 0
     this.historyScrolling.clear()
     this.historyPointer = false
     this.historyTouch = false
+    this.transcriptPointer = false
+    this.transcriptTouch = false
     this.elements?.scroller.removeEventListener('scroll', this.onScroll)
     this.elements?.scroller.removeEventListener('scrollend', this.onScrollEnd, true)
     for (const type of READING_INTENTS) this.elements?.scroller.removeEventListener(type, this.onIntent, true)
@@ -1013,6 +1023,31 @@ export class ChatViewport {
   get historyInputHeld(): boolean { return this.historyTouch || this.historyPointer }
 
   /**
+   * Whether the reader is currently pressing, selecting, or operating a popup
+   * on the transcript, so automatic tail-follow must not move content under the pointer.
+   * @returns true while an active transcript interaction owns the viewport geometry.
+   */
+  interactionHeld(): boolean {
+    if (this.transcriptPointer || this.transcriptTouch) return true
+    const elements = this.elements
+    if (elements === null) return false
+    const doc = elements.column.ownerDocument
+    if (elements.column.querySelector('[data-text-interaction-surface][aria-hidden="false"]') !== null) return true
+    const selection = doc.getSelection()
+    if (selection !== null && !selection.isCollapsed && selection.rangeCount > 0) {
+      const range = selection.getRangeAt(0)
+      if (elements.column.contains(range.startContainer) || elements.column.contains(range.endContainer)) return true
+    }
+    if (doc.querySelector('[role="menu"]:not([data-menu-phase="dismiss"]):not([data-menu-phase="replace"])') !== null) {
+      return true
+    }
+    for (const dialog of doc.querySelectorAll<HTMLElement>('[role="dialog"]')) {
+      if (dialog.style.getPropertyValue('position-anchor').startsWith('--dsh-stat-')) return true
+    }
+    return false
+  }
+
+  /**
    * Select consumption behavior from current input and motion state.
    * @returns the blocker or positioning path for a prepared page.
    */
@@ -1061,19 +1096,46 @@ export class ChatViewport {
     }
   }
 
-  private readonly onHistoryPointerDown = (): void => {
-    this.historyPointer = true
+  private readonly onHistoryPointerDown = (event: Event): void => {
+    const button = 'button' in event ? (event as PointerEvent).button : undefined
+    if (button !== 2) this.historyPointer = true
+    if ((event.target as Partial<Element>).closest?.('[data-composer-seat]') == null) {
+      this.transcriptPointer = true
+    }
     this.events?.history?.()
   }
-  private readonly onHistoryTouch = (): void => {
+  private readonly onHistoryTouch = (event: Event): void => {
     this.historyTouch = true
+    if ((event.target as Partial<Element>).closest?.('[data-composer-seat]') == null) {
+      this.transcriptTouch = true
+    }
     this.events?.history?.()
   }
   private readonly onHistoryRelease = (event: Event): void => {
-    if (event.type === 'pointerup' || event.type === 'pointercancel') this.historyPointer = false
-    if (event.type === 'touchend' || event.type === 'touchcancel') {
-      this.historyTouch = 'touches' in event && (event as TouchEvent).touches.length > 0
+    if (event.type === 'pointerup' || event.type === 'pointercancel') {
+      this.historyPointer = false
+      this.transcriptPointer = false
     }
+    if (event.type === 'touchend' || event.type === 'touchcancel') {
+      const active = 'touches' in event && (event as TouchEvent).touches.length > 0
+      this.historyTouch = active
+      if (!active) this.transcriptTouch = false
+    }
+    this.events?.history?.()
+  }
+  private readonly onContextMenu = (event: Event): void => {
+    this.historyPointer = false
+    this.transcriptPointer = false
+    this.events?.history?.()
+    if ((event.target as Partial<Element>).closest?.('[data-composer-seat]') != null) return
+    this.events?.contextMenu?.()
+  }
+  private readonly onWindowBlur = (): void => {
+    if (!this.historyPointer && !this.transcriptPointer && !this.historyTouch && !this.transcriptTouch) return
+    this.historyPointer = false
+    this.transcriptPointer = false
+    this.historyTouch = false
+    this.transcriptTouch = false
     this.events?.history?.()
   }
 

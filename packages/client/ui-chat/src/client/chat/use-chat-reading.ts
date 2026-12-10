@@ -161,6 +161,7 @@ export class ChatReading {
     if (this.follow.animating) return
     if ((!scroll.movedByReader && this.state.followingTail)
       || (scroll.movedByReader && Math.abs(scroll.metrics.top - scroll.metrics.floor) < 1)) {
+      if (!scroll.movedByReader && this.viewport.interactionHeld()) return
       this.followTail()
       this.sampled?.({ position: null, movedByReader: scroll.movedByReader, followingTail: true })
       return
@@ -189,11 +190,13 @@ export class ChatReading {
     this.flushSample()
   }
 
-  /** Reconcile a layout change without overriding unsampled reader input. */
+  /** Reconcile a layout change without overriding unsampled reader input or active transcript interactions. */
   onResize(): void {
     if (this.pending) return
-    if (this.state.followingTail) this.followTail()
-    else this.refreshActiveTurn()
+    if (this.state.followingTail) {
+      if (this.viewport.interactionHeld()) return
+      this.followTail()
+    } else this.refreshActiveTurn()
   }
 
   /** Resolve the active turn from tail ownership or a coalesced reading-line probe. */
