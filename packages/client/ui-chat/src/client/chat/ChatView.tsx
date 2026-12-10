@@ -1,7 +1,7 @@
 // An enclosing `[data-conversation-scroll]` owns scrolling when present;
 // otherwise this view owns it. Each row subscribes to one stable node key.
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { Fragment, createElement, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import type {
   NodeKey, RenderEntry,
 } from '@deepseek-ai/dsh-client-ui-conversation/client'
@@ -9,7 +9,7 @@ import type { InboxState } from '@deepseek-ai/dsh-agent/types'
 import type { PendingSubmission } from '@deepseek-ai/dsh-api-session-controller/client'
 import {
   Button, FenceCodeBlock, IconChevronDownOutlineRegular, MarkdownDelegateProvider, Modal,
-  type MarkdownDelegateFenceInfo, type MarkdownMenuTarget,
+  type MarkdownDelegateFenceInfo, type MarkdownDelegateInlineInfo, type MarkdownMenuTarget,
 } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import { isAtOrOutside } from '../contract/group-tree.ts'
 import type { ChatFlowHookContext, ChatViewSlotProps, OpenFileOptions } from '../contract/slots.ts'
@@ -60,6 +60,8 @@ const EMPTY_PENDING: readonly PendingInput[] = []
 
 /** How long fold transitions stay enabled after a Turn stops running. */
 const MOTION_TAIL_MS = 800
+const noopSubscribe = (): (() => void) => () => {}
+const zeroSnapshot = (): number => 0
 
 /**
  * The chat view slot entry: pure component over the composed props; each
@@ -69,7 +71,7 @@ export function ChatView({
   useSession, useChat, useConversation, useSessions, renderSlot,
   sessionId, openFile, openExternalLink, resolveFilePath, useContextMenu,
   loadOlder, consumeOlder, loadThrough, loadImage, inspectCall, inspectRequest, chatScroll, forkAt,
-  usePresentation, useProjection, useInteractionIds, dispatchInteraction, t, fileDrag,
+  usePresentation, useProjection, useInteractionIds, dispatchInteraction, markdownInline, t, fileDrag,
 }: ChatViewSlotProps) {
   const { getTriggerProps } = useContextMenu()
   const getMarkdownTriggerProps = useCallback((target: MarkdownMenuTarget) => getTriggerProps(() => {
@@ -128,6 +130,35 @@ export function ChatView({
       <FenceCodeBlock lang={fence.lang} code={fence.code} streaming={fence.streaming} labels={codeLabels} diff={false} />
     ),
   }), [renderSlot, codeLabels])
+  const markdownInlineRevision = useSyncExternalStore(
+    markdownInline?.subscribe ?? noopSubscribe,
+    markdownInline?.getSnapshot ?? zeroSnapshot,
+  )
+  const renderInline = useMemo(() => {
+    if (markdownInline === undefined || markdownInlineRevision === 0 || !markdownInline.hasRules()) {
+      return undefined
+    }
+    return (info: MarkdownDelegateInlineInfo) => {
+      const segments = markdownInline.evaluate(info.text, info.source)
+      if (segments === undefined) return undefined
+      return segments.map((segment, index) => {
+        if (segment.kind === 'text') return segment.text
+        const fallback = info.source === 'inlineCode'
+          ? createElement('code', null, segment.text)
+          : segment.text
+        const rendered = renderSlot('conversation.chat.markdown.inline', {
+          text: segment.text,
+          source: info.source,
+          token: segment.token,
+          fallback,
+        }, {
+          entryKey: segment.token.kind,
+          fallback,
+        })
+        return <Fragment key={`${segment.token.kind}:${segment.token.start}:${index}`}>{rendered ?? fallback}</Fragment>
+      })
+    }
+  }, [markdownInline, markdownInlineRevision, renderSlot])
   const running = useSession(s => s.running)
   // Fold transitions run while a Turn is live, while an input is pending, and briefly after settling.
   const [motionTail, setMotionTail] = useState(false)
@@ -302,6 +333,7 @@ export function ChatView({
               openExternalLink={openExternalLink}
               fileImages={fileImages}
               renderCode={renderCode}
+              renderInline={renderInline}
             >
               {chatFlow}
             </MarkdownDelegateProvider>

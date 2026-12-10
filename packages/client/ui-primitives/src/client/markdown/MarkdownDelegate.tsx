@@ -31,6 +31,19 @@ export interface MarkdownDelegateFenceInfo {
   readonly meta?: string | undefined
 }
 
+/** Markdown inline node origin passed to {@link MarkdownDelegate.renderInline}. */
+export type MarkdownDelegateInlineSource = 'text' | 'inlineCode'
+
+/** One settled Markdown text or inline-code node offered to {@link MarkdownDelegate.renderInline}. */
+export interface MarkdownDelegateInlineInfo {
+  /** Plain text value or normalized inline-code value. */
+  readonly text: string
+  /** Whether `text` originated in plain text or inline code. */
+  readonly source: MarkdownDelegateInlineSource
+  /** Whether the surrounding document is still streaming. */
+  readonly streaming: boolean
+}
+
 /** Navigation capabilities supplied by the nearest Markdown owner. */
 export interface MarkdownDelegate {
   /** Open an object menu without executing its normal activation. */
@@ -61,9 +74,18 @@ export interface MarkdownDelegate {
    * @returns the rendered block.
    */
   readonly renderCode?: ((fence: MarkdownDelegateFenceInfo) => ReactNode) | undefined
+  /**
+   * Render one settled Markdown text or inline-code node, or return `undefined` to keep default Markdown output.
+   * Absent or while streaming, plain text and inline code render unchanged.
+   * @param info - node text, origin (`text` or `inlineCode`), and streaming state.
+   * @returns replacement React content, or `undefined` to preserve default rendering.
+   */
+  readonly renderInline?: ((info: MarkdownDelegateInlineInfo) => ReactNode | undefined) | undefined
 }
 
-const MarkdownDelegateContext = createContext<MarkdownDelegate>({})
+const DEFAULT_DELEGATE: MarkdownDelegate = { renderInline: undefined }
+
+const MarkdownDelegateContext = createContext<MarkdownDelegate>(DEFAULT_DELEGATE)
 
 /** Props for one Markdown navigation scope. */
 export interface MarkdownDelegateProviderProps extends MarkdownDelegate {
@@ -83,9 +105,12 @@ export function MarkdownDelegateProvider({
   fileImages,
   getTriggerProps,
   renderCode,
+  renderInline,
 }: MarkdownDelegateProviderProps): ReactNode {
-  const delegate = useMemo(() => ({ openExternalLink, openFile, fileImages, getTriggerProps, renderCode }),
-    [openExternalLink, openFile, fileImages, getTriggerProps, renderCode])
+  const delegate = useMemo(
+    () => ({ openExternalLink, openFile, fileImages, getTriggerProps, renderCode, renderInline }),
+    [openExternalLink, openFile, fileImages, getTriggerProps, renderCode, renderInline],
+  )
   return (
     <MarkdownDelegateContext.Provider value={delegate}>
       {children}

@@ -227,6 +227,13 @@ export function apply(ctx: Context): void {
   }, TranscriptViewRow))
 
   const connectionState = (ctx.get('connection') as ConnectionHandle).state
+  const inlineRegistry = 'markdownInline' in ctx.uiConversation ? ctx.uiConversation.markdownInline : undefined
+  const markdownInline: ChatViewInjected['markdownInline'] = inlineRegistry === undefined ? undefined : {
+    subscribe: listener => inlineRegistry.subscribe(listener),
+    getSnapshot: () => inlineRegistry.getSnapshot(),
+    hasRules: () => inlineRegistry.entries().length > 0,
+    evaluate: (text, source) => inlineRegistry.evaluate(text, source),
+  }
   const nodeSources = (binding: SessionBinding): Pick<ChatViewInjected, 'keyedHooks'> => {
     const chat = chatSource(binding)
     const conversation = ctx.uiConversation.binding(binding)
@@ -263,6 +270,7 @@ export function apply(ctx: Context): void {
         'conversation.chat.flow': { kind: 'single', scope: 'session', inject: CHAT_FLOW_INJECT },
         'conversation.chat.text-interaction': { kind: 'keyed', scope: 'session' },
         'conversation.chat.markdown.fence': { kind: 'hoc', scope: 'session' },
+        'conversation.chat.markdown.inline': { kind: 'keyed', scope: 'session', inline: true },
         'conversation.chat.aside': { kind: 'single', scope: 'session' },
       },
       store: chatStore,
@@ -275,6 +283,7 @@ export function apply(ctx: Context): void {
           fileDrag: ctx.fileDrag.actions,
           hooks: { presentation, interactionIds: ctx.uiConversation.interactions },
           dispatchInteraction: gesture => ctx.uiConversation.interactions.dispatch(sessionId, gesture),
+          markdownInline,
           // Files open in the right Sidebar, not in a desktop application: the
           // content stays in the product, beside the conversation that produced
           // it. An absolute path names its file wherever the Session works. A

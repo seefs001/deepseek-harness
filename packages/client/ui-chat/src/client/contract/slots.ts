@@ -1,5 +1,5 @@
 /** Chat-owned Slot declarations and composed component props. */
-import type { RefObject } from 'react'
+import type { ReactNode, RefObject } from 'react'
 import type { MessageId } from '@deepseek-ai/dsh-llm/types'
 import type { SessionId, SessionSeq } from '@deepseek-ai/dsh-session/types'
 import type { PendingSubmission } from '@deepseek-ai/dsh-api-session-controller/client'
@@ -9,6 +9,7 @@ import type {
   CommandNode, CompactionSummaryNode, ConversationLocationDataStore, ConversationTurnDataMap,
   TextInteractionGesture, TextInteractionSurface,
   ConversationGroupData, GroupSnapshot,
+  MarkdownInlineSegment, MarkdownInlineSource, MarkdownInlineToken,
   MessageImageLoader, MessageImageSource, MessageImagesOwnerProps, RenderEntry, TurnLocation, UserTextFacts, UserTextInput,
 } from '@deepseek-ai/dsh-client-ui-conversation/client'
 import type {
@@ -321,6 +322,18 @@ export interface ChatScrollPosition {
   readonly scrollTop: number
 }
 
+/** Owner currency of one settled Markdown inline entity token. */
+export interface MarkdownInlineOwnerProps {
+  /** Exact matched substring from the Markdown text or inline-code node. */
+  readonly text: string
+  /** Whether the token originated in plain Markdown text or inline code. */
+  readonly source: MarkdownInlineSource
+  /** Matched token coordinates, kind, and optional rule payload. */
+  readonly token: MarkdownInlineToken
+  /** Default inert representation (plain text or `<code>` element) when no renderer claims or renders the token. */
+  readonly fallback: ReactNode
+}
+
 /** Shared settings source for the performance row, composer, and turn tail. */
 export interface PerformanceUsageInjected {
   hooks: {
@@ -337,6 +350,13 @@ export interface ChatViewInjected {
   resolveFilePath: (path: string) => string
   /** Dispatch one gesture to the Conversation plugin registry. */
   dispatchInteraction: (gesture: TextInteractionGesture) => string | null
+  /** Optional reactive evaluator for settled Markdown inline entity rules. */
+  readonly markdownInline?: {
+    readonly subscribe: (listener: () => void) => () => void
+    readonly getSnapshot: () => number
+    readonly hasRules: () => boolean
+    readonly evaluate: (text: string, source: MarkdownInlineSource) => readonly MarkdownInlineSegment[] | undefined
+  } | undefined
   hooks: {
     /** Live plugin IDs; removed plugins dismiss their active surface. */
     interactionIds: ObservableSnapshot<readonly string[]>
@@ -399,7 +419,7 @@ export type ChatFlowSlotProps =
 /** Full Chat view props. */
 export type ChatViewSlotProps =
   PropsRuntime<'conversation.view'>
-  & PropsRenderSlots<'conversation.chat.flow' | 'conversation.chat.text-interaction' | 'conversation.chat.markdown.fence' | 'conversation.chat.aside'>
+  & PropsRenderSlots<'conversation.chat.flow' | 'conversation.chat.text-interaction' | 'conversation.chat.markdown.fence' | 'conversation.chat.markdown.inline' | 'conversation.chat.aside'>
   & PropsStore<ChatStore>
   & InjectFace<ChatViewInjected>
   & PropsLocale<'chat'>
@@ -440,6 +460,8 @@ declare module '@deepseek-ai/dsh-client-ui-slots/client' {
     'conversation.chat.text-interaction': { kind: 'keyed'; scope: 'session'; owner: TextInteractionSurface }
     /** Language-keyed layers around one Markdown fence in the Chat flow; the content is the plain code block. */
     'conversation.chat.markdown.fence': { kind: 'hoc'; scope: 'session'; owner: MarkdownDelegateFenceInfo }
+    /** Keyed inline entity renderers for settled Markdown text and inline-code tokens in the Chat flow. */
+    'conversation.chat.markdown.inline': { kind: 'keyed'; scope: 'session'; inline: true; owner: MarkdownInlineOwnerProps }
     /**
      * One Session-level occupant beside the transcript, such as a summary
      * panel. Every Chat View occurrence renders it in a zero-height layer at

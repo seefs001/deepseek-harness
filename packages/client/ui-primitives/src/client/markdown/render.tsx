@@ -28,7 +28,7 @@ import { isExplicitFilePath, parseFileLink } from './file-link.ts'
 import { renderTexToReact } from './katex.tsx'
 import type {} from './math.ts'
 import { LinkIconMedium, classifyLinkPath } from '../LinkIcon.tsx'
-import { useMarkdownDelegate } from './MarkdownDelegate.tsx'
+import { useMarkdownDelegate, type MarkdownDelegate } from './MarkdownDelegate.tsx'
 import { HoverCard } from '../HoverCard.tsx'
 import { DraggableImage } from '../DraggableImage.tsx'
 import { ImageLightbox } from '../ImageLightbox.tsx'
@@ -235,6 +235,8 @@ export interface MarkdownRenderContext {
   readonly pathImages: MarkdownPathImages | undefined
   /** Raw HTML renders nothing instead of literal text. */
   readonly omitHtml: boolean
+  /** Settled inline entity renderer supplied by the nearest delegate; absent during streaming or when inactive. */
+  readonly renderInline?: MarkdownDelegate['renderInline']
   /** Inside an anchor's children: interactive mentions must not nest there. */
   readonly inLink?: boolean
   /** Reference targets visible to this pass. */
@@ -314,8 +316,13 @@ function renderChildren(
 
 function renderNode(node: Md.RootContent, key: Key, context: MarkdownRenderContext): ReactNode {
   switch (node.type) {
-    case 'text':
+    case 'text': {
+      if (context.inLink !== true && !context.streaming && context.renderInline !== undefined) {
+        const rendered = context.renderInline({ text: node.value, source: 'text', streaming: false })
+        if (rendered !== undefined) return <Fragment key={key}>{rendered}</Fragment>
+      }
       return node.value
+    }
     case 'paragraph':
       return <p key={key}>{renderChildren(node.children, context)}</p>
     case 'heading':
@@ -370,6 +377,10 @@ function renderNode(node: Md.RootContent, key: Key, context: MarkdownRenderConte
             </button>
           </code>
         )
+      }
+      if (context.inLink !== true && !context.streaming && context.renderInline !== undefined) {
+        const rendered = context.renderInline({ text: value, source: 'inlineCode', streaming: false })
+        if (rendered !== undefined) return <Fragment key={key}>{rendered}</Fragment>
       }
       return <code key={key}>{value}</code>
     }
