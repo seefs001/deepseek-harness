@@ -440,8 +440,12 @@ export function SidebarRoot({
               )}
             </nav>
           )}
-          {sectionsRegion}
           <div className={css.regionArea}>
+            {sectionsRegion !== null && (
+              <div className={css.sectionsArea}>
+                {sectionsRegion}
+              </div>
+            )}
             {workspacesRegion}
           </div>
         </div>
