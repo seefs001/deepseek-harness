@@ -221,6 +221,27 @@ export function createBorderGlowController(glow: HTMLElement, disc: HTMLElement)
   let observer: ResizeObserver | null = null
   let active = false
   let clearFadeWait: (() => void) | null = null
+  let listeningVisibility = false
+
+  const isDocumentHidden = (): boolean => typeof document !== 'undefined' && document.hidden
+
+  const onVisibilityChange = (): void => {
+    if (!active || animation === null) return
+    if (isDocumentHidden()) animation.pause()
+    else animation.play()
+  }
+
+  const attachVisibility = (): void => {
+    if (listeningVisibility || typeof document === 'undefined') return
+    document.addEventListener('visibilitychange', onVisibilityChange)
+    listeningVisibility = true
+  }
+
+  const detachVisibility = (): void => {
+    if (!listeningVisibility || typeof document === 'undefined') return
+    document.removeEventListener('visibilitychange', onVisibilityChange)
+    listeningVisibility = false
+  }
 
   const clearPendingFade = (): void => {
     clearFadeWait?.()
@@ -229,6 +250,7 @@ export function createBorderGlowController(glow: HTMLElement, disc: HTMLElement)
 
   const cancel = (): void => {
     clearPendingFade()
+    detachVisibility()
     animation?.cancel()
     animation = null
     observer?.disconnect()
@@ -259,6 +281,7 @@ export function createBorderGlowController(glow: HTMLElement, disc: HTMLElement)
         iterations: Infinity,
         easing: 'linear',
       })
+      if (isDocumentHidden()) animation.pause()
       track = next
       previousLeft = rect.left
       return
@@ -279,7 +302,9 @@ export function createBorderGlowController(glow: HTMLElement, disc: HTMLElement)
       active = nextActive
       clearPendingFade()
       if (nextActive) {
-        animation?.play()
+        attachVisibility()
+        if (isDocumentHidden()) animation?.pause()
+        else animation?.play()
         sync()
         if (observer === null && typeof ResizeObserver === 'function') {
           observer = new ResizeObserver(() => { sync() })
@@ -287,6 +312,7 @@ export function createBorderGlowController(glow: HTMLElement, disc: HTMLElement)
         }
         return
       }
+      detachVisibility()
       if (animation === null) {
         cancel()
         return

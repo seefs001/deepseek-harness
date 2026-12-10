@@ -57,6 +57,22 @@ type CurrentCheckpointIdentity = CheckpointIdentity & {
 }
 
 const PREDECESSOR_TITLE_KEY = 'title' as Extract<keyof SessionProjectionMap, string>
+/** Maximum full per-session checkpoint records retained in RAM; older sessions reload on demand. */
+const FULL_RECORD_LRU_CAPACITY = 32
+/** Upper bound on estimated JSON bytes for a row retained in the always-resident summary index. */
+const SUMMARY_ROW_MAX_BYTES = 2048
+
+/** Lightweight in-memory summary entry kept per session so listing reads stay zero-I/O without pinning heavy rows. */
+interface SummaryIndexEntry {
+  readonly identity: CheckpointIdentity
+  readonly summaryRows: CheckpointRecord['rows']
+  /** Keys stripped from `summaryRows` due to size; `undefined` when every row is retained. */
+  readonly strippedKeys: ReadonlySet<string> | undefined
+  cachedSummaryView?: {
+    readonly keys: ProjectionKeySelection
+    readonly snapshot: ProjectionSnapshot | undefined
+  }
+}
 
 export { checkpointIdentity, checkpointRecord, checkpointRow, projectionCacheDomainSpec } from './spec.ts'
 export type { CheckpointIdentity, CheckpointRecord } from './spec.ts'
@@ -110,10 +126,7 @@ export class SessionProjectionCache extends Service {
 
   private table?: KvTable<SessionId, CheckpointRecord>
   private readonly dirty = new Map<Session, DirtyState>()
-  private readonly summaryViewCache = new WeakMap<
-    CheckpointRecord,
-    { readonly keys: ProjectionKeySelection; readonly snapshot: ProjectionSnapshot | undefined }
-  >()
+  private readonly summaryIndex = new Map<SessionId, SummaryIndexEntry>()
 
   constructor(ctx: Context, public config: Config) {
     super(ctx, 'sessionProjectionCache')
@@ -121,8 +134,27 @@ export class SessionProjectionCache extends Service {
 
   /** Open the domain and install the write-behind listeners. */
   protected async [Service.init](): Promise<void> {
-    const domain = await this.ctx.storageDomain.open(projectionCacheDomainSpec)
-    this.ctx.effect(() => () => domain.close(), 'sessionProjectionCache.domainClose')
+    const domain = await this.ctx.storageDomain.open(projectionCacheDomainSpec, {
+      maxCachedRecords: FULL_RECORD_LRU_CAPACITY,
+      onRecordLoaded: (table, key, value) => {
+        if (table === 'sessions') {
+          this.summaryIndex.set(key as SessionId, summarizeCheckpointRecord(value as CheckpointRecord))
+        }
+      },
+    })
+    this.ctx.effect(() => () => {
+      this.summaryIndex.clear()
+      return domain.close()
+    }, 'sessionProjectionCache.domainClose')
+    this.ctx.on('domain/changed', (change) => {
+      if (change.domain !== projectionCacheDomainSpec.name || change.table !== 'sessions') return
+      const id = change.key as SessionId
+      if (change.operation === 'put') {
+        this.summaryIndex.set(id, summarizeCheckpointRecord(change.value as CheckpointRecord))
+      } else {
+        this.summaryIndex.delete(id)
+      }
+    })
     this.table = domain.table('sessions')
     this.installWritePath()
   }
@@ -132,15 +164,21 @@ export class SessionProjectionCache extends Service {
    * identity matches `expected`. A session id names a slot, not a lifecycle:
    * a recreated id or a persistence store swapped under a surviving cache
    * must not let an old record seed state folded from an unrelated log.
-   * Synchronous from the domain's in-memory state — the same state every
-   * write mutated, so a read can never go around the write chain to the
-   * medium.
+   * Checks the lightweight in-memory summary index first and only consults the
+   * bounded LRU / on-demand medium read when heavy rows were stripped.
    * @param id - the session whose record is read.
    * @param expected - the log identity the caller holds (live or stored header).
    * @returns the identity-matching record, or `undefined` (absent or unrelated).
    */
   private recordFor(id: SessionId, expected: CurrentCheckpointIdentity): CheckpointRecord | undefined {
-    const record = this.requireTable().get(id)
+    const table = this.requireTable()
+    void table.size
+    const summary = this.summaryIndex.get(id)
+    if (summary === undefined || !identityMatches(summary.identity, expected)) return undefined
+    if (summary.strippedKeys === undefined) {
+      return { identity: summary.identity, rows: summary.summaryRows }
+    }
+    const record = table.get(id)
     if (record === undefined) return undefined
     return identityMatches(record.identity, expected) ? record : undefined
   }
@@ -168,10 +206,17 @@ export class SessionProjectionCache extends Service {
     meta: SessionHeader,
     keys?: ProjectionKeySelection,
   ): ProjectionSnapshot | undefined {
+    const table = this.requireTable()
+    void table.size
     const expected = lifecycleIdentityOf(meta)
-    const record = this.requireTable().get(meta.id)
+    const summary = this.summaryIndex.get(meta.id)
+    if (summary === undefined || !currentLifecycleMatches(summary.identity, expected)) return undefined
+    if (summary.strippedKeys === undefined || !selectionNeedsStrippedKeys(keys, summary.strippedKeys)) {
+      return this.viewRows(summary.summaryRows, keys, summary)
+    }
+    const record = table.get(meta.id)
     if (record === undefined || !currentLifecycleMatches(record.identity, expected)) return undefined
-    return this.viewRecord(record, keys)
+    return this.viewRows(record.rows, keys, undefined)
   }
 
   /**
@@ -190,10 +235,11 @@ export class SessionProjectionCache extends Service {
    *   incompatible with the title unit.
    */
   cachedPredecessorTitle(meta: SessionHeader): ProjectionSnapshot | undefined {
+    void this.requireTable().size
     const expected = lifecycleIdentityOf(meta)
-    const record = this.requireTable().get(meta.id)
-    if (record === undefined || !predecessorIdentityMatches(record.identity, expected)) return undefined
-    return this.viewRecord(record, [PREDECESSOR_TITLE_KEY])
+    const summary = this.summaryIndex.get(meta.id)
+    if (summary === undefined || !predecessorIdentityMatches(summary.identity, expected)) return undefined
+    return this.viewRows(summary.summaryRows, [PREDECESSOR_TITLE_KEY], undefined)
   }
 
   /**
@@ -203,18 +249,21 @@ export class SessionProjectionCache extends Service {
    * live Session's seqs is decided by the face that serves the block, not
    * here.
    */
-  private viewRecord(
-    record: CheckpointRecord,
-    keys?: ProjectionKeySelection,
+  private viewRows(
+    rows: CheckpointRecord['rows'],
+    keys: ProjectionKeySelection | undefined,
+    summaryEntry: SummaryIndexEntry | undefined,
   ): ProjectionSnapshot | undefined {
-    const cacheable = keys !== undefined && keys === this.ctx.sessionProjections.summaryKeys()
+    const cacheable = summaryEntry !== undefined
+      && keys !== undefined
+      && keys === this.ctx.sessionProjections.summaryKeys()
     if (cacheable) {
-      const cached = this.summaryViewCache.get(record)
+      const cached = summaryEntry.cachedSummaryView
       if (cached !== undefined && cached.keys === keys) return cached.snapshot
     }
-    const values = this.ctx.sessionProjections.viewCheckpoint(record.rows, keys)
+    const values = this.ctx.sessionProjections.viewCheckpoint(rows, keys)
     let asOfSeq: ProjectionSnapshot['asOfSeq'] | undefined
-    for (const [key, row] of Object.entries(record.rows)) {
+    for (const [key, row] of Object.entries(rows)) {
       if (!Object.hasOwn(values, key)) continue
       if (asOfSeq === undefined || row.seq < asOfSeq) asOfSeq = row.seq
     }
@@ -224,7 +273,7 @@ export class SessionProjectionCache extends Service {
         Object.freeze(snapshot.values)
         Object.freeze(snapshot)
       }
-      this.summaryViewCache.set(record, { keys, snapshot })
+      summaryEntry.cachedSummaryView = { keys, snapshot }
     }
     return snapshot
   }
@@ -493,6 +542,86 @@ function lifecycleIdentityMatches(
   return stored.createdAt === expected.createdAt
     && stored.cwd === expected.cwd
     && (stored.isSeeded ?? false) === expected.isSeeded
+}
+
+/** Extract lightweight rows for the always-resident summary index while shedding heavy payloads. */
+function summarizeCheckpointRecord(record: CheckpointRecord): SummaryIndexEntry {
+  const summaryRows: CheckpointRecord['rows'] = {}
+  let strippedKeys: Set<string> | undefined
+  for (const [key, row] of Object.entries(record.rows)) {
+    if (key === PREDECESSOR_TITLE_KEY || estimateJsonBytes(row.val, SUMMARY_ROW_MAX_BYTES) <= SUMMARY_ROW_MAX_BYTES) {
+      summaryRows[key] = row
+    } else {
+      strippedKeys ??= new Set()
+      strippedKeys.add(key)
+    }
+  }
+  return {
+    identity: record.identity,
+    summaryRows,
+    strippedKeys,
+  }
+}
+
+/** Whether a key selection requests any row that was stripped from the in-memory summary index. */
+function selectionNeedsStrippedKeys(
+  keys: ProjectionKeySelection | undefined,
+  strippedKeys: ReadonlySet<string>,
+): boolean {
+  if (keys === undefined) return true
+  if (keys instanceof Set) {
+    for (const stripped of strippedKeys) {
+      if (keys.has(stripped as Extract<keyof SessionProjectionMap, string>)) return true
+    }
+    return false
+  }
+  for (const key of keys) {
+    if (strippedKeys.has(key)) return true
+  }
+  return false
+}
+
+/** Bounded JSON size estimator that short-circuits as soon as `limit` is exceeded. */
+function estimateJsonBytes(value: unknown, limit: number): number {
+  let bytes = 0
+  const visit = (node: unknown): boolean => {
+    if (node === null || typeof node === 'boolean') {
+      bytes += 5
+      return bytes > limit
+    }
+    if (typeof node === 'number') {
+      bytes += 12
+      return bytes > limit
+    }
+    if (typeof node === 'string') {
+      bytes += node.length + 2
+      return bytes > limit
+    }
+    if (Array.isArray(node)) {
+      bytes += 2
+      if (bytes > limit) return true
+      for (let index = 0; index < node.length; index++) {
+        if (visit(node[index])) return true
+        bytes += 1
+        if (bytes > limit) return true
+      }
+      return false
+    }
+    if (typeof node === 'object') {
+      bytes += 2
+      if (bytes > limit) return true
+      for (const [key, entry] of Object.entries(node as Record<string, unknown>)) {
+        bytes += key.length + 4
+        if (bytes > limit) return true
+        if (visit(entry)) return true
+      }
+      return false
+    }
+    bytes += 8
+    return bytes > limit
+  }
+  visit(value)
+  return bytes
 }
 
 export default SessionProjectionCache

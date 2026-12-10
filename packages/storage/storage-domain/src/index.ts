@@ -13,8 +13,7 @@ import { storageBackendServiceKey } from '@deepseek-ai/dsh-storage'
 import { DomainError } from './error.ts'
 import { descriptorOf } from './spec.ts'
 import type { DomainSpec } from './spec.ts'
-import { DomainImpl } from './domain.ts'
-import type { Domain } from './domain.ts'
+import { DomainImpl, type BoundedTableConfig, type Domain } from './domain.ts'
 
 export { DomainError } from './error.ts'
 export type { DomainErrorCode, DomainErrorOptions, InvalidRecordDetail } from './error.ts'
@@ -61,6 +60,18 @@ export const Config: z<Config> = z.object({
   routes: z.dict(z.string()).default({}),
 })
 
+/** Optional tuning for `DomainFacility.open`. */
+export interface OpenDomainOptions {
+  /**
+   * Maximum full records kept in memory per table when the routed backend
+   * supports synchronous point reads (`KvUnit.readRecordSync`). Evicted
+   * records reload on demand into a per-table LRU cache.
+   */
+  readonly maxCachedRecords?: number
+  /** Invoked once for each validated table record loaded during `open()`. */
+  readonly onRecordLoaded?: (table: string, key: string, value: unknown) => void
+}
+
 /**
  * The mounted domain facility. Opens declared domains over routed backends;
  * one facility instance owns the open-domain table and enforces single-open
@@ -100,9 +111,13 @@ export class DomainFacility {
    * @param spec - The domain declaration, typically from `defineDomain`.
    * @returns the opened domain handle, typed by the spec.
    */
-  async open<S extends DomainSpec>(spec: S): Promise<Domain<S>> {
+  async open<S extends DomainSpec>(spec: S, options?: OpenDomainOptions): Promise<Domain<S>> {
     if (this.reserved.has(spec.name)) {
       throw new DomainError('already-open', `domain '${spec.name}' is already open`)
+    }
+    const maxCachedRecords = options?.maxCachedRecords
+    if (maxCachedRecords !== undefined && (!Number.isInteger(maxCachedRecords) || maxCachedRecords < 1)) {
+      throw new RangeError(`domain '${spec.name}': maxCachedRecords must be a positive integer`)
     }
     this.reserved.add(spec.name)
     try {
@@ -117,9 +132,14 @@ export class DomainFacility {
       const unit = await backend.kv.open(descriptorOf(spec))
       try {
         const snapshot = await unit.loadAll()
+        const boundedLimit = maxCachedRecords !== undefined && unit.readRecordSync !== undefined
+          ? maxCachedRecords
+          : undefined
         const tables = new Map<string, Map<string, unknown>>()
+        const boundedTables = boundedLimit === undefined ? undefined : new Map<string, BoundedTableConfig>()
         for (const [table, tableSpec] of Object.entries(spec.tables)) {
           const records = new Map<string, unknown>()
+          const presentKeys = boundedLimit === undefined ? undefined : new Set<string>()
           for (const [key, raw] of Object.entries(snapshot.tables[table] ?? {})) {
             let parsed: unknown
             try {
@@ -137,9 +157,27 @@ export class DomainFacility {
               )
               continue
             }
-            records.set(key, parsed)
+            options?.onRecordLoaded?.(table, key, parsed)
+            if (presentKeys !== undefined && boundedLimit !== undefined) {
+              presentKeys.add(key)
+              records.set(key, parsed)
+              while (records.size > boundedLimit) {
+                const oldest = records.keys().next().value
+                if (oldest === undefined) break
+                records.delete(oldest)
+              }
+            } else {
+              records.set(key, parsed)
+            }
           }
           tables.set(table, records)
+          if (boundedTables !== undefined && presentKeys !== undefined && boundedLimit !== undefined) {
+            boundedTables.set(table, {
+              maxCachedRecords: boundedLimit,
+              presentKeys,
+              parseValue: raw => tableSpec.valueSchema.parse(raw),
+            })
+          }
         }
         // A null stored global means "never written": serve `initial` without
         // materializing it — the first `set` writes.
@@ -155,7 +193,7 @@ export class DomainFacility {
         const domain: DomainImpl = new DomainImpl(this.ctx, spec, unit, tables, globalValue, () => {
           this.domains.delete(spec.name)
           this.reserved.delete(spec.name)
-        })
+        }, boundedTables)
         this.domains.set(spec.name, domain)
         // The single type-erasure point: DomainImpl is the untyped runtime,
         // Domain<S> the spec-typed view; the unknown hop is required because

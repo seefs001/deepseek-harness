@@ -28,8 +28,8 @@
  */
 
 import { mkdir, readFile, readdir, rename, rm } from 'node:fs/promises'
+import { readFileSync, type Dirent } from 'node:fs'
 import { dirname, join } from 'node:path'
-import type { Dirent } from 'node:fs'
 import { StorageError } from '@deepseek-ai/dsh-storage'
 import type { KvUnit, KvUnitDescriptor } from '@deepseek-ai/dsh-storage'
 import { fsyncDirectory, writeAtomic } from './atomic.ts'
@@ -38,6 +38,8 @@ import type { UnitState } from './format.ts'
 
 /** Keys become path segments in this layout; this set is path-safe on every OS. */
 const SAFE_KEY_RE = /^[a-zA-Z0-9_-]+$/
+/** Maximum concurrent file reads during `loadTableRecords` to prevent EMFILE and memory spikes. */
+const LOAD_CONCURRENCY = 16
 
 /**
  * Open one `per-record`-layout unit under `root`: the unit directory is
@@ -152,23 +154,36 @@ async function bootstrapLegacyUnit(descriptor: KvUnitDescriptor, dir: string, st
     for (const [key, value] of Object.entries(records)) {
       const path = join(dir, table, `${key}.json`)
       await mkdir(dirname(path), { recursive: true, mode: 0o700 })
-      await writeAtomic(path, serializeRecord(descriptor.version, value))
+      await writeAtomic(path, serializeRecord(descriptor.version, value, descriptor.compact === true))
       target.set(key, value)
     }
   }
 }
 
 /**
- * Read one declared table's record documents into `records`.
+ * Read one declared table's record documents into `records` with bounded concurrency.
  */
 async function loadTableRecords(records: Map<string, unknown>, versions: readonly number[], dir: string): Promise<void> {
   const files = await readdir(dir, { withFileTypes: true })
-  const loaded = await Promise.all(files.map(async (file) => {
-    if (!file.name.endsWith('.json')) return
+  const candidates: Array<{ key: string; path: string }> = []
+  for (const file of files) {
+    if (!file.name.endsWith('.json')) continue
     const key = file.name.slice(0, -'.json'.length)
-    if (!SAFE_KEY_RE.test(key)) return
-    const record = await readRecord(join(dir, file.name), versions)
-    if (record !== undefined) return [key, record] as const
+    if (!SAFE_KEY_RE.test(key)) continue
+    candidates.push({ key, path: join(dir, file.name) })
+  }
+  if (candidates.length === 0) return
+  const loaded = new Array<readonly [string, unknown] | undefined>(candidates.length)
+  let cursor = 0
+  const workers = Math.min(LOAD_CONCURRENCY, candidates.length)
+  await Promise.all(Array.from({ length: workers }, async () => {
+    while (true) {
+      const index = cursor++
+      const item = candidates[index]
+      if (item === undefined) return
+      const record = await readRecord(item.path, versions)
+      if (record !== undefined) loaded[index] = [item.key, record] as const
+    }
   }))
   for (const record of loaded) {
     if (record !== undefined) records.set(...record)
@@ -212,6 +227,18 @@ export class PerRecordJsonUnit implements KvUnit {
       tables[table] = Object.fromEntries(records)
     }
     return { tables, global: state.global }
+  }
+
+  /** Synchronously read one record document from disk; foreign or absent documents return `undefined`. */
+  readRecordSync(table: string, key: string): unknown {
+    this.assertOpen()
+    const dir = this.tableDir(table)
+    if (!SAFE_KEY_RE.test(key)) return undefined
+    try {
+      return parseRecord(readFileSync(join(dir, `${key}.json`), 'utf8'), acceptedStamps(this.descriptor))
+    } catch {
+      return undefined
+    }
   }
 
   /** Durably replace one record: its own document, atomically. */
@@ -350,7 +377,7 @@ export class PerRecordJsonUnit implements KvUnit {
 
   /** Durably replace one document, creating its parent directory. */
   private async writeDocument(path: string, value: unknown): Promise<void> {
-    const text = serializeRecord(this.descriptor.version, value)
+    const text = serializeRecord(this.descriptor.version, value, this.descriptor.compact === true)
     await mkdir(dirname(path), { recursive: true, mode: 0o700 })
     await writeAtomic(path, text)
   }

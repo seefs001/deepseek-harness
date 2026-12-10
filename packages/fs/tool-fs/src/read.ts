@@ -135,7 +135,7 @@ function formatDedupReadOutput(hit: DedupedReadHit): string {
  */
 export function applyReadTool(ctx: Context, caps: ReadToolCaps, selection: CallFileSelection): void {
   const sessionReads = new WeakMap<object, Map<string, CachedReadEntry>>()
-  const dedupedCalls = new Map<unknown, DedupedReadHit>()
+  const dedupedCalls = new WeakMap<WeakKey, DedupedReadHit>()
 
   function cacheForSession(session: object): Map<string, CachedReadEntry> {
     let entries = sessionReads.get(session)

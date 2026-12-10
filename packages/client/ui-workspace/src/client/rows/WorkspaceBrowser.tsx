@@ -588,6 +588,20 @@ const SessionTree = memo(function SessionTree({
     return cached
   }
 
+  const extraRowsPropsCache = useRef(
+    new Map<string, { readonly workspaceId: WorkspaceId; readonly path: string; readonly wide: true }>(),
+  )
+  const getExtraRowsProps = (workspaceId: WorkspaceId, path: string) => {
+    const cacheKey = `${workspaceId}\0${path}`
+    let cached = extraRowsPropsCache.current.get(cacheKey)
+    if (cached === undefined) {
+      if (extraRowsPropsCache.current.size > 256) extraRowsPropsCache.current.clear()
+      cached = { workspaceId, path, wide: true }
+      extraRowsPropsCache.current.set(cacheKey, cached)
+    }
+    return cached
+  }
+
   const rowKeys: string[] = groups.length === 0 ? ['empty'] : []
   const renderGroup = (group: GroupNode, depth: number): ReactNode => {
     const workspaceId = group.workspaceId
@@ -755,7 +769,7 @@ const SessionTree = memo(function SessionTree({
           </button>
         )}
         {workspaceId !== undefined && group.cwd !== undefined && group.expanded
-          && renderSlot('sidebar.workspace.extra.rows', { workspaceId, path: group.cwd, wide: true })}
+          && renderSlot('sidebar.workspace.extra.rows', getExtraRowsProps(workspaceId, group.cwd))}
       </div>
     )
   }

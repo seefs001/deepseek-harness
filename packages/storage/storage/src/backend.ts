@@ -73,6 +73,12 @@ export interface KvUnitDescriptor {
    * The legacy per-record bootstrap also accepts listed versions.
    */
   readonly compatibleVersions?: readonly number[]
+  /**
+   * Optional serialization hint for text-based backends: `true` writes compact
+   * JSON without pretty indentation (useful for large derived caches). Omitted
+   * or `false` preserves human-readable pretty formatting.
+   */
+  readonly compact?: boolean
 }
 
 /**
@@ -138,6 +144,17 @@ export interface KvUnit {
    * @returns resolution after the backend accepted the batch.
    */
   deleteRecords(table: string, keys: readonly string[]): Promise<void>
+
+  /**
+   * Optional synchronous point-read of one record directly from the medium,
+   * allowing bounded-cache domains to reload evicted records on demand without
+   * pinning every historical payload in RAM. Backends that cannot serve a
+   * synchronous read omit this member.
+   * @param table - Declared table name.
+   * @param key - Record key.
+   * @returns the opaque stored record, or `undefined` when absent or unreadable.
+   */
+  readRecordSync?(table: string, key: string): unknown
 
   /**
    * Move one record's stored document out of the unit's readable set,

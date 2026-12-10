@@ -8,7 +8,7 @@ import type {} from '@deepseek-ai/dsh-client-file-upload'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import type {} from '@deepseek-ai/dsh-session-projection-cache'
 import type { SessionObservation } from '@deepseek-ai/dsh-session-query'
-import { Remote, RemoteError, TypertRemoteService, principalOf } from '@deepseek-ai/dsh-typert-protocol'
+import { Remote, RemoteError, TypertRemoteService, principalOf, type PeerId } from '@deepseek-ai/dsh-typert-protocol'
 import { canonicalClientTimeZone } from '@deepseek-ai/dsh-util-time'
 import { assertNever } from '@deepseek-ai/dsh-util-values'
 import type {} from '@deepseek-ai/dsh-api-remote-access'
@@ -110,6 +110,8 @@ export class SessionController extends TypertRemoteService {
   private listState!: ApiSessionList
   private readonly listWorkSliceMs: number
   private readonly promotions = new Set<Promise<void>>()
+  private readonly followedByPeer = new Map<PeerId, Map<SessionId, number>>()
+  private readonly followedCounts = new Map<SessionId, number>()
 
   /**
    * @param ctx - Host context containing the Session capability assembly.
@@ -123,7 +125,7 @@ export class SessionController extends TypertRemoteService {
   protected async [Service.init](): Promise<void> {
     const ctx = this.ctx
     ctx.typert.resources.register('session', { resolve: resolveSessionResource })
-    this.agents = new ApiSessionAgentController(ctx)
+    this.agents = new ApiSessionAgentController(ctx, sessionId => this.isSessionFollowed(sessionId))
     this.agents.initialize()
     this.commands = new SessionCommandController(ctx, this.agents, process.cwd())
     ctx.effect(() => ctx.fileUploads.registerAgentResolver(async (sessionId) => {
@@ -158,6 +160,7 @@ export class SessionController extends TypertRemoteService {
       ctx.emit('api-session/added', this.listState.summaryFor(session))
     })
     ctx.on('session/disposed', (session) => {
+      if (this.agents.isReapingToCold(session.id)) return
       ctx.emit('api-session/removed', session.id)
     })
     const publishAgentAvailability = ({ agent }: { agent: Agent }): undefined => {
@@ -423,7 +426,9 @@ export class SessionController extends TypertRemoteService {
    */
   @Remote({ mode: 'stream' })
   follow(request: SessionFollowRequest, signal: AbortSignal): AsyncIterable<SessionFollowFrame> {
-    return this.webController.follow(request, signal)
+    const peerId = this.ctx.invocation?.peer.id
+    const sessionId = request.address.kind === 'session' ? request.address.sessionId : request.address.childSessionId
+    return this.trackFollow(peerId, sessionId, this.webController.follow(request, signal))
   }
 
   /**
@@ -444,7 +449,11 @@ export class SessionController extends TypertRemoteService {
    */
   @Remote({ mode: 'stream' })
   async *control(signal: AbortSignal): AsyncIterable<SessionControlFrame> {
-    for await (const frame of this.controlState.control(signal)) {
+    const peerId = this.ctx.invocation?.peer.id
+    const includeDetailFor = peerId === undefined
+      ? undefined
+      : (sessionId: SessionId): boolean => this.isPeerFollowing(peerId, sessionId)
+    for await (const frame of this.controlState.control(signal, includeDetailFor)) {
       switch (frame.type) {
         case 'baseline': {
           const projections = Object.fromEntries(Object.entries(frame.value.projections)
@@ -458,6 +467,46 @@ export class SessionController extends TypertRemoteService {
         /* v8 ignore next -- closed control-frame union. */
         default:
           assertNever(frame)
+      }
+    }
+  }
+
+  private isPeerFollowing(peerId: PeerId, sessionId: SessionId): boolean {
+    return (this.followedByPeer.get(peerId)?.get(sessionId) ?? 0) > 0
+  }
+
+  private isSessionFollowed(sessionId: SessionId): boolean {
+    return (this.followedCounts.get(sessionId) ?? 0) > 0
+  }
+
+  private async *trackFollow(
+    peerId: PeerId | undefined,
+    sessionId: SessionId,
+    frames: AsyncIterable<SessionFollowFrame>,
+  ): AsyncIterable<SessionFollowFrame> {
+    this.followedCounts.set(sessionId, (this.followedCounts.get(sessionId) ?? 0) + 1)
+    if (peerId !== undefined) {
+      let peerSessions = this.followedByPeer.get(peerId)
+      if (peerSessions === undefined) {
+        peerSessions = new Map()
+        this.followedByPeer.set(peerId, peerSessions)
+      }
+      peerSessions.set(sessionId, (peerSessions.get(sessionId) ?? 0) + 1)
+    }
+    try {
+      yield* frames
+    } finally {
+      const nextCount = (this.followedCounts.get(sessionId) ?? 1) - 1
+      if (nextCount <= 0) this.followedCounts.delete(sessionId)
+      else this.followedCounts.set(sessionId, nextCount)
+      if (peerId !== undefined) {
+        const peerSessions = this.followedByPeer.get(peerId)
+        if (peerSessions !== undefined) {
+          const nextPeerCount = (peerSessions.get(sessionId) ?? 1) - 1
+          if (nextPeerCount <= 0) peerSessions.delete(sessionId)
+          else peerSessions.set(sessionId, nextPeerCount)
+          if (peerSessions.size === 0) this.followedByPeer.delete(peerId)
+        }
       }
     }
   }

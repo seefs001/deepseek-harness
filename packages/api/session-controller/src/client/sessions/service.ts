@@ -117,6 +117,25 @@ export interface SessionBinding {
 // consumers keep their import site.
 export { scopeOf } from '../scope.ts'
 
+function sameSessionSummary(left: SessionSummary, right: SessionSummary): boolean {
+  return left.id === right.id
+    && left.title === right.title
+    && left.displayTitle === right.displayTitle
+    && left.cwd === right.cwd
+    && left.parentId === right.parentId
+    && left.origin === right.origin
+    && left.formatStatus === right.formatStatus
+    && left.running === right.running
+    && left.retainedBy === right.retainedBy
+    && left.blank === right.blank
+    && left.updatedAt === right.updatedAt
+    && left.projectionValues === right.projectionValues
+}
+
+function reuseSummary(previous: SessionSummary | undefined, candidate: SessionSummary): SessionSummary {
+  return previous !== undefined && sameSessionSummary(previous, candidate) ? previous : candidate
+}
+
 /**
  * Display title projection: durable title, project directory basename, then
  * the raw id.
@@ -654,7 +673,8 @@ export class ClientSessions implements ISessions {
 
   /** Project the manager's list snapshot into the store (title derivation is display-only). */
   private projectList(): void {
-    const previousById = this.list.getSnapshot().byId
+    const previous = this.list.getSnapshot()
+    const previousById = previous.byId
     const {
       items, phase, projectionsBySession,
     } = this.manager.getListSnapshot()
@@ -662,7 +682,7 @@ export class ClientSessions implements ISessions {
     const byId: Record<SessionId, SessionSummary> = {}
     for (const entry of items) {
       ids.push(entry.sessionId)
-      byId[entry.sessionId] = {
+      byId[entry.sessionId] = reuseSummary(previousById[entry.sessionId], {
         id: entry.sessionId,
         displayTitle: displayTitleOf(entry.title, entry.cwd, entry.sessionId),
         running: entry.running,
@@ -677,10 +697,12 @@ export class ClientSessions implements ISessions {
         ...(entry.cwd !== undefined ? { cwd: entry.cwd } : {}),
         ...(entry.parentSessionId !== undefined ? { parentId: entry.parentSessionId } : {}),
         ...(entry.origin !== undefined ? { origin: entry.origin } : {}),
-      }
+      })
     }
-    for (const [parentId, projection] of Object.entries(projectionsBySession)) {
-      for (const child of projection.values.subagentCatalog ?? []) {
+    for (const parentId of Object.keys(projectionsBySession) as SessionId[]) {
+      const catalog = projectionsBySession[parentId]?.values.subagentCatalog
+      if (catalog === undefined || catalog.length === 0) continue
+      for (const child of catalog) {
         if (child.mode === 'external') continue
         const childId = child.id
         const summary = byId[childId]
@@ -689,19 +711,19 @@ export class ClientSessions implements ISessions {
         const title = typeof projectedTitle === 'string' && projectedTitle !== '' ? projectedTitle : undefined
         const displayTitle = title ?? child.label ?? childId
         if (summary === undefined) {
-          byId[childId] = {
-            id: childId, displayTitle, parentId: parentId as SessionId,
+          byId[childId] = reuseSummary(previousById[childId], {
+            id: childId, displayTitle, parentId,
             origin: 'subagent', running: this.scopes.get(childId)?.session.getSnapshot().running ?? false, blank: false, updatedAt: 0,
             retainedBy: this.retentionSnapshot(childId).retainedBy,
             ...(projectionValues === undefined ? {} : { projectionValues }),
             ...(title === undefined ? {} : { title }),
-          }
+          })
         } else if (summary.displayTitle !== displayTitle || summary.projectionValues !== projectionValues) {
-          byId[childId] = {
+          byId[childId] = reuseSummary(previousById[childId], {
             ...summary,
             displayTitle,
             ...(projectionValues === undefined ? {} : { projectionValues }),
-          }
+          })
         }
       }
     }
@@ -709,13 +731,13 @@ export class ClientSessions implements ISessions {
       if (byId[id] !== undefined) continue
       const address = this.manager.subagentAddress(id)
       if (address === undefined) continue
-      const previous = previousById[id]
+      const previousRow = previousById[id]
       const snapshot = record.session.getSnapshot()
       const projectionValues = this.manager.projectionValues(id)
       const projectedTitle = projectionValues?.title
-      const title = typeof projectedTitle === 'string' && projectedTitle !== '' ? projectedTitle : previous?.title
-      byId[id] = {
-        ...(previous ?? { id, displayTitle: id, updatedAt: 0 }),
+      const title = typeof projectedTitle === 'string' && projectedTitle !== '' ? projectedTitle : previousRow?.title
+      byId[id] = reuseSummary(previousRow, {
+        ...(previousRow ?? { id, displayTitle: id, updatedAt: 0 }),
         running: snapshot.running,
         retainedBy: record.retention.retainedBy,
         blank: snapshot.blank,
@@ -723,9 +745,26 @@ export class ClientSessions implements ISessions {
         origin: 'subagent',
         ...(projectionValues === undefined ? {} : { projectionValues }),
         ...(title === undefined ? {} : { title, displayTitle: title }),
-      }
+      })
     }
-    this.list.set({ ids, byId, phase, projectionsBySession })
+    const stableIds = ids.length === previous.ids.length && ids.every((id, index) => id === previous.ids[index])
+      ? previous.ids
+      : ids
+    const nextKeys = Object.keys(byId) as SessionId[]
+    const prevKeys = Object.keys(previousById)
+    const stableById = nextKeys.length === prevKeys.length
+      && nextKeys.every(id => byId[id] === previousById[id])
+      ? previousById
+      : byId
+    if (
+      stableIds === previous.ids
+      && stableById === previousById
+      && phase === previous.phase
+      && projectionsBySession === previous.projectionsBySession
+    ) {
+      return
+    }
+    this.list.set({ ids: stableIds, byId: stableById, phase, projectionsBySession })
   }
 
   private startScopeDrop(

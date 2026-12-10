@@ -96,6 +96,9 @@ export class ProjectionValueStore {
   /** Coarse any-key channel (no snapshot cache to rebuild: reads hit rows directly). */
   private readonly anyNotifier = new Notifier(() => {})
 
+  /** @param onChange - Optional synchronous per-key observer invoked whenever a key's row changes. */
+  constructor(private readonly onChange?: (key: string) => void) {}
+
   /**
    * Key-addressed bare observable face (the useProjection resolution path).
    * Always defined — absence is an `undefined` snapshot, never a missing
@@ -221,6 +224,7 @@ export class ProjectionValueStore {
 
   private changed(key: string): void {
     this.valuesCache = undefined
+    this.onChange?.(key)
     this.channels.get(key)?.notifier.markDirty()
     this.anyNotifier.markDirty()
   }

@@ -7,6 +7,9 @@ import type { SessionStatusSnapshot } from '@deepseek-ai/dsh-client-ui-session-s
 import type { ObservableSnapshot } from '@deepseek-ai/dsh-client-store'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 
+/** Maximum number of passive unread-completed Sessions exempted from the recent-view limit. */
+const MAX_UNREAD_COMPLETED_VIEWS = 4
+
 /**
  * Attention-ordered retention of non-blank Sessions left by the main view.
  *
@@ -107,17 +110,30 @@ export class RecentSessionViews {
   }
 
   /**
-   * The candidates to keep, in order: every eligible Session needing attention plus the first `limit` others.
-   * No limit keeps every counted Session, which reaches the same result as the main view alone being loaded before
-   * the Host sends one.
+   * The candidates to keep, in order: every eligible active/pending Session, up to
+   * {@link MAX_UNREAD_COMPLETED_VIEWS} most-recent unread-completed Sessions, plus the first `limit`
+   * remaining Sessions. No limit keeps every counted Session while the Host has not yet sent one.
    */
   private selected(): SessionId[] {
     const { byId } = this.sessions.list.getSnapshot()
     const workspaces = this.workspaces.list.getSnapshot()
     const status = this.status.getSnapshot()
     const eligible = this.order.filter(id => id !== this.current && isEligible(id, byId, workspaces))
+    // Keep at most MAX_UNREAD_COMPLETED_VIEWS most recently left unread-completed Sessions outside
+    // the counted limit; older unread completions join the counted eviction pool.
+    const exemptUnread = new Set<SessionId>()
+    for (const id of eligible) {
+      if (exemptUnread.size >= MAX_UNREAD_COMPLETED_VIEWS) break
+      if (!needsUrgentAttention(id, byId, status) && status.get(id)?.completionUnread === true) {
+        exemptUnread.add(id)
+      }
+    }
     // A Session the main view already retains, but has not shown yet, takes no recent-view slot.
-    const counted = eligible.filter(id => !needsAttention(id, byId, status) && (byId[id]?.retainedBy.mainView ?? 0) === 0)
+    const counted = eligible.filter(id => (
+      !needsUrgentAttention(id, byId, status)
+      && !exemptUnread.has(id)
+      && (byId[id]?.retainedBy.mainView ?? 0) === 0
+    ))
     const countedIds = new Set(counted)
     const pinned = new Set(workspaces.pinnedSessionIds)
     // Pinned Sessions take the limit first, so eviction reaches them only after every unpinned Session.
@@ -147,9 +163,9 @@ function isEligible(sessionId: SessionId, byId: SessionListState['byId'], worksp
   return row !== undefined && !row.blank && !workspaces.archivedSessionIds.includes(sessionId)
 }
 
-/** Whether the user is likely to return to a Session: it runs, awaits the user, or has an unread completion. */
-function needsAttention(sessionId: SessionId, byId: SessionListState['byId'], status: SessionStatusSnapshot): boolean {
+/** Whether a Session actively runs or awaits immediate user input. */
+function needsUrgentAttention(sessionId: SessionId, byId: SessionListState['byId'], status: SessionStatusSnapshot): boolean {
   const current = status.get(sessionId)
   return byId[sessionId]?.running === true || current?.running === true
-    || current?.pendingInteraction !== undefined || current?.completionUnread === true
+    || current?.pendingInteraction !== undefined
 }

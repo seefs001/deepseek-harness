@@ -276,13 +276,9 @@
   opacity: 0;
 }
 
-/* The last visible row before the status must contain output, not an input.
-   Hidden and empty seats do not separate a user message from the status, and
-   the steering/Inbox echoes after the status are outside the count. */
-:is(.column, :global([data-slot="conversation.chat.flow"])) > :nth-last-child(2 of :not([hidden]):not([data-pending-steering]):not(.flowItem:is(:empty, :has(> [data-slot="conversation.chat.node"]:empty)))):is(
-  .flowItem:not([data-chat-flow-kind="user"]):not([data-chat-flow-kind="steering"]):not([data-chat-flow-kind="turn-trigger"]),
-  [data-chat-group-key]
-) ~ .running > .runningDivider {
+/* ChatFlow marks data-show-divider when the last visible row before the status
+   contains output rather than an input, avoiding an O(N) :nth-last-child/:has scan. */
+.running[data-show-divider] > .runningDivider {
   opacity: 1;
 }
 
@@ -333,28 +329,28 @@
 
 .runningWhaleAnimated {
   display: none;
-  position: absolute;
-  inset: 0;
 }
 
 .runningWhaleStill {
-  display: initial;
+  display: block;
 }
 
-@supports (mask-mode: alpha) and (mask-image: url('')) {
-  @media (prefers-reduced-motion: no-preference) and (forced-colors: none) {
-    .runningWhaleAnimated {
-      display: block;
-      background: currentColor;
-      mask: url('../assets/running-whale@2x.png') center / 100% 100% no-repeat;
-      mask-mode: alpha;
-      /* Keep animated-mask repaints on an icon-sized composited layer. */
-      will-change: transform;
-    }
+@keyframes whale-tail-pulse {
+  0%, 100% {
+    transform: translateY(0) rotate(0deg);
+    opacity: 0.92;
+  }
+  50% {
+    transform: translateY(-1px) rotate(-6deg);
+    opacity: 0.65;
+  }
+}
 
-    .runningWhaleStill {
-      display: none;
-    }
+@media (prefers-reduced-motion: no-preference) {
+  .runningWhaleStill {
+    transform-origin: 50% 85%;
+    animation: whale-tail-pulse 1.8s ease-in-out infinite;
+    will-change: transform, opacity;
   }
 }
 

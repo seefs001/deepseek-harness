@@ -84,6 +84,11 @@ export const SESSION_QUERY_SQLITE_SNIPPET_CHARS = 240
 
 // One transient source change gets a retry; repeated churn fails rather than monopolizing the queue.
 const STABLE_OBSERVATION_ATTEMPTS = 2
+// Incremental persisted-session commit batch size: bounds peak RAM and ensures forward progress
+// survives aborts, timeouts, and concurrent live-session churn on large cold backfills.
+const PERSISTED_COMMIT_BATCH_SIZE = 32
+// Upper bound on total observation passes even when batches keep making forward progress.
+const MAX_PROGRESS_OBSERVATION_ATTEMPTS = 64
 
 /** SQLite module/handle opening phase; `never` disables full-text search entirely. */
 export type OpenAt = 'startup' | 'first-search' | 'never'
@@ -130,17 +135,24 @@ interface ResolvedConfig {
   preparedSessionCacheSize: number
 }
 
-interface ObservedSession {
+interface ObservedPersistedData {
   header: SessionHeader
   inheritedEventCount: SessionLogOffset
   documents: SessionEventSearchDocument[]
+}
+
+interface ObservedSession extends ObservedPersistedData {
   fingerprint: string
 }
 
 interface ObservedPersistedSession {
   header: SessionHeader
   revision: SessionPersistenceRevision
-  loaded?: ObservedSession
+}
+
+interface PendingPersistedSession {
+  loaded: ObservedPersistedData
+  revision: SessionPersistenceRevision
 }
 
 interface PersistenceBinding {
@@ -151,6 +163,7 @@ interface PersistenceBinding {
 interface Observation {
   persistenceBinding: PersistenceBinding
   persisted: Map<SessionId, ObservedPersistedSession>
+  pendingPersisted: PendingPersistedSession[]
   live: Map<SessionId, ObservedSession>
 }
 
@@ -234,6 +247,7 @@ export class SqliteSessionQueryEngine extends SessionQueryEngine {
   private _persistenceEpoch = 0
   private _globalGeneration = 0
   private _localGeneration = 0
+  private readonly _unreadableRevisions = new Map<SessionId, SessionPersistenceRevision>()
   private _tail: Promise<void> = Promise.resolve()
   private _closed = false
   private _closePromise: Promise<void> | undefined
@@ -418,20 +432,32 @@ export class SqliteSessionQueryEngine extends SessionQueryEngine {
     const liveById = new Map(liveRows.map(row => [row.id as SessionId, row]))
     const observation = await this._observeStable(persistedById, signal)
     assertNotAborted(signal)
+
+    const pointerChanged = this._lastPersistenceIdentity !== undefined
+      && this._lastPersistenceIdentity !== observation.persistenceBinding.identity
+    if (pointerChanged || observation.persistenceBinding.service !== undefined) {
+      for (const [id, revision] of this._unreadableRevisions) {
+        if (observation.persisted.get(id)?.revision !== revision) {
+          this._unreadableRevisions.delete(id)
+        }
+      }
+    }
+
     const persistentChanges = observation.persistenceBinding.service === undefined
       ? []
-      : [...observation.persisted.values()].filter(entry => entry.loaded !== undefined)
+      : observation.pendingPersisted
     const persistentDeletes = observation.persistenceBinding.service === undefined
       ? []
-      : persistedRows.filter(row => !observation.persisted.has(row.id as SessionId))
+      : [...persistedById.keys()].filter((id) => {
+        const current = observation.persisted.get(id)
+        return current === undefined || this._unreadableRevisions.get(id) === current.revision
+      })
     const liveChanges = [...observation.live.values()].filter((entry) => {
       const indexed = liveById.get(entry.header.id)
       const persisted = observation.persisted.has(entry.header.id) ? 1 : 0
       return indexed?.fingerprint !== entry.fingerprint || indexed.persisted !== persisted
     })
     const liveDeletes = liveRows.filter(row => !observation.live.has(row.id as SessionId))
-    const pointerChanged = this._lastPersistenceIdentity !== undefined
-      && this._lastPersistenceIdentity !== observation.persistenceBinding.identity
     const hasWrites = persistentChanges.length > 0
       || persistentDeletes.length > 0
       || liveChanges.length > 0
@@ -454,10 +480,8 @@ export class SqliteSessionQueryEngine extends SessionQueryEngine {
       try {
         db.exec('BEGIN IMMEDIATE')
         began = true
-        for (const row of persistentDeletes) this._deleteSession('persisted', row.id as SessionId)
+        for (const id of persistentDeletes) this._deleteSession('persisted', id)
         for (const entry of persistentChanges) {
-          /* v8 ignore next -- observation loads every entry whose revision differs */
-          if (entry.loaded === undefined) throw new Error(`missing loaded revision for session "${entry.header.id}"`)
           this._replacePersistedSession(entry.loaded, entry.revision, nextMainGeneration)
         }
         if (persistentChanges.length > 0 || persistentDeletes.length > 0) {
@@ -493,16 +517,71 @@ export class SqliteSessionQueryEngine extends SessionQueryEngine {
     return observation.persistenceBinding
   }
 
+  private _commitPersistedBatch(
+    batch: readonly PendingPersistedSession[],
+    persistedById: Map<SessionId, IndexedPersistedRow>,
+    indexedInBinding: Set<SessionId>,
+  ): void {
+    if (batch.length === 0) return
+    const db = this._requireDb()
+    const nextMainGeneration = this._mainGeneration() + 1
+    let began = false
+    try {
+      db.exec('BEGIN IMMEDIATE')
+      began = true
+      for (const entry of batch) {
+        this._replacePersistedSession(entry.loaded, entry.revision, nextMainGeneration)
+      }
+      db.prepare('UPDATE search_state SET global_generation = ? WHERE singleton = 1').run(nextMainGeneration)
+      db.exec('COMMIT')
+    } catch (error: unknown) {
+      /* v8 ignore next -- a BEGIN failure has no transaction to roll back; the common wrapper still reports it. */
+      if (began) {
+        /* v8 ignore next 5 -- ROLLBACK failure requires a SQLite double fault; the original failure remains actionable. */
+        try {
+          db.exec('ROLLBACK')
+        } catch (_rollbackFailed) {
+          // The original SQLite failure remains the actionable cause.
+        }
+      }
+      throw new SessionQueryError(
+        `session-search reconciliation failed: ${errorMessage(error)}`,
+        'SESSION_QUERY_INDEX_FAILED',
+        { cause: error },
+      )
+    }
+    for (const entry of batch) {
+      const id = entry.loaded.header.id
+      persistedById.set(id, { id, revision: entry.revision, generation: nextMainGeneration })
+      indexedInBinding.add(id)
+    }
+    this._globalGeneration += 1
+  }
+
   private async _observeStable(
-    indexed: ReadonlyMap<SessionId, IndexedPersistedRow>,
+    indexed: Map<SessionId, IndexedPersistedRow>,
     signal: AbortSignal | undefined,
   ): Promise<Observation> {
-    for (let attempt = 0; attempt < STABLE_OBSERVATION_ATTEMPTS; attempt += 1) {
+    const indexedInBinding = new Set<SessionId>()
+    let committedBatchBinding: PersistenceBinding | undefined
+    let noProgressAttempts = 0
+    let totalAttempts = 0
+    while (
+      noProgressAttempts < STABLE_OBSERVATION_ATTEMPTS
+      && totalAttempts < MAX_PROGRESS_OBSERVATION_ATTEMPTS
+    ) {
+      totalAttempts += 1
       assertNotAborted(signal)
       const persistenceBinding = this._persistenceBinding
       const persistence = persistenceBinding.service
+      if (committedBatchBinding !== undefined && committedBatchBinding !== persistenceBinding) {
+        indexedInBinding.clear()
+        committedBatchBinding = undefined
+      }
       const initiallyLive = new Set(this.ctx.sessions.list().map(session => session.id))
       let persisted = new Map<SessionId, ObservedPersistedSession>()
+      let pendingPersisted: PendingPersistedSession[] = []
+      let madeProgressThisAttempt = false
       if (persistence !== undefined) {
         try {
           const canReuseIndexed = this._lastPersistenceIdentity === undefined
@@ -512,25 +591,79 @@ export class SqliteSessionQueryEngine extends SessionQueryEngine {
           assertNotAborted(signal)
           persisted = materializePersistenceSnapshots(before)
           for (const entry of persisted.values()) {
-            if (canReuseIndexed && indexed.get(entry.header.id)?.revision === entry.revision) continue
+            const id = entry.header.id
+            const reusable = canReuseIndexed || indexedInBinding.has(id)
+            if (reusable && indexed.get(id)?.revision === entry.revision) continue
+            if (reusable && this._unreadableRevisions.get(id) === entry.revision) continue
             // Skip work already shadowed by a live owner. The cold read is
             // non-mutating (interrupted turns are balanced in memory only), so
             // an owner attaching after this check cannot cause side effects;
             // the live-membership retry below makes the returned observation
             // live-preferred.
-            if (initiallyLive.has(entry.header.id) || this.ctx.sessions.get(entry.header.id) !== undefined) continue
+            if (initiallyLive.has(id) || this.ctx.sessions.get(id) !== undefined) continue
             assertNotAborted(signal)
-            const loaded = await readColdSessionLog(persistence, entry.header.id, signal)
+            let loaded: Awaited<ReturnType<typeof readColdSessionLog>>
+            try {
+              loaded = await readColdSessionLog(persistence, id, signal)
+            } catch (readError: unknown) {
+              if (isAbort(readError) || signal?.aborted) throw readError
+              if (this._persistenceBinding !== persistenceBinding) throw readError
+              if (isSkippableColdReadError(readError)) {
+                if (!hasErrorName(readError, 'SessionPersistenceNotFoundError')) {
+                  this._unreadableRevisions.set(id, entry.revision)
+                  indexedInBinding.add(id)
+                  this.ctx.logger.warn(
+                    `session-search skipping unreadable persisted session "${id}": ${errorMessage(readError)}`,
+                  )
+                }
+                continue
+              }
+              throw readError
+            }
             assertNotAborted(signal)
             assertSessionHeadersCompatible(entry.header, loaded.header)
-            entry.loaded = observeSession(loaded.header, loaded.inheritedEventCount, loaded.events)
+            pendingPersisted.push({
+              loaded: observePersistedSession(loaded.header, loaded.inheritedEventCount, loaded.events),
+              revision: entry.revision,
+            })
+            if (pendingPersisted.length >= PERSISTED_COMMIT_BATCH_SIZE) {
+              assertNotAborted(signal)
+              if (this._persistenceBinding !== persistenceBinding) break
+              this._commitPersistedBatch(pendingPersisted, indexed, indexedInBinding)
+              pendingPersisted = []
+              madeProgressThisAttempt = true
+              committedBatchBinding = persistenceBinding
+            }
+          }
+          if (this._persistenceBinding !== persistenceBinding) {
+            if (!madeProgressThisAttempt) noProgressAttempts += 1
+            continue
           }
           assertNotAborted(signal)
           const afterSnapshots = await persistence.list(listOptions)
           assertNotAborted(signal)
           const after = materializePersistenceSnapshots(afterSnapshots)
-          if (!samePersistenceSnapshots(persisted, after, initiallyLive)) continue
-          if (this._persistenceBinding !== persistenceBinding) continue
+          if (!samePersistenceSnapshots(persisted, after, initiallyLive)) {
+            if (madeProgressThisAttempt && pendingPersisted.length > 0 && this._persistenceBinding === persistenceBinding) {
+              const stableTail = pendingPersisted.filter((item) => {
+                const id = item.loaded.header.id
+                if (initiallyLive.has(id) || this.ctx.sessions.get(id) !== undefined) return false
+                const current = after.get(id)
+                return current !== undefined
+                  && current.revision === item.revision
+                  && sameHeader(item.loaded.header, current.header)
+              })
+              if (stableTail.length > 0) {
+                this._commitPersistedBatch(stableTail, indexed, indexedInBinding)
+              }
+            }
+            if (!madeProgressThisAttempt) noProgressAttempts += 1
+            continue
+          }
+          if (this._persistenceBinding !== persistenceBinding) {
+            if (!madeProgressThisAttempt) noProgressAttempts += 1
+            continue
+          }
           // Live sessions are observed authoritatively in memory below; refresh
           // their durable presence metadata from the post-scan snapshot so
           // concurrent live writes during a cold scan do not fail stability.
@@ -545,7 +678,10 @@ export class SqliteSessionQueryEngine extends SessionQueryEngine {
               cause: error,
             })
           }
-          if (this._persistenceBinding !== persistenceBinding) continue
+          if (this._persistenceBinding !== persistenceBinding) {
+            if (!madeProgressThisAttempt) noProgressAttempts += 1
+            continue
+          }
           if (error instanceof SessionQueryError) throw error
           throw new SessionQueryError(
             `session-search persistence observation failed: ${errorMessage(error)}`,
@@ -561,8 +697,17 @@ export class SqliteSessionQueryEngine extends SessionQueryEngine {
         if (durable !== undefined) assertSessionHeadersCompatible(observed.header, durable.header)
         live.set(session.id, observed)
       }
-      if (!sameSessionIds(initiallyLive, live)) continue
-      return { persistenceBinding, persisted, live }
+      if (!sameSessionIds(initiallyLive, live)) {
+        if (madeProgressThisAttempt && pendingPersisted.length > 0 && this._persistenceBinding === persistenceBinding) {
+          const stableTail = pendingPersisted.filter(item => !live.has(item.loaded.header.id))
+          if (stableTail.length > 0) {
+            this._commitPersistedBatch(stableTail, indexed, indexedInBinding)
+          }
+        }
+        if (!madeProgressThisAttempt) noProgressAttempts += 1
+        continue
+      }
+      return { persistenceBinding, persisted, pendingPersisted, live }
     }
     throw new SessionQueryError(
       'session-search persistence observation did not stabilize after one retry',
@@ -589,7 +734,7 @@ export class SqliteSessionQueryEngine extends SessionQueryEngine {
   }
 
   private _replacePersistedSession(
-    entry: ObservedSession,
+    entry: ObservedPersistedData,
     revision: SessionPersistenceRevision,
     generation: number,
   ): void {
@@ -877,6 +1022,19 @@ function selectedDocumentsParams(query: string, persistenceVisible: boolean): Ar
   ]
 }
 
+function observePersistedSession(
+  header: SessionHeader,
+  inheritedEventCount: SessionLogOffset,
+  events: readonly SessionEvent[],
+): ObservedPersistedData {
+  const detachedHeader = structuredClone(header)
+  return {
+    header: detachedHeader,
+    inheritedEventCount,
+    documents: buildSessionEventSearchDocuments(detachedHeader.id, events),
+  }
+}
+
 function observeLive(session: Session): ObservedSession {
   // oxlint-disable-next-line typescript/no-deprecated -- Existing Session history read; migration deferred.
   return observeSession(session.header, session.inheritedEventCount, session.snapshotEvents())
@@ -1134,6 +1292,16 @@ function asError(error: unknown): Error {
   return error instanceof Error
     ? error
     : new Error('session-search dependency rejected with a non-Error value', { cause: error })
+}
+
+function hasErrorName(error: unknown, name: string): boolean {
+  return error instanceof Error && error.name === name
+}
+
+function isSkippableColdReadError(error: unknown): boolean {
+  return hasErrorName(error, 'SessionPersistenceCorruptionError')
+    || hasErrorName(error, 'SessionFormatUnsupportedError')
+    || hasErrorName(error, 'SessionPersistenceNotFoundError')
 }
 
 function errorMessage(error: unknown): string {

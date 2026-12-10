@@ -311,11 +311,14 @@ export class SessionCommandController {
             : { agentPreset: composition.agentPreset }),
         },
       })
-      await agents.createFromData(child, {
+      const forked: unknown = await agents.createFromData(child, {
         mode: 'create',
         agentOptions: { provider, model },
         setup: composition.setup,
       })
+      if (forked !== undefined && forked !== null && typeof forked === 'object' && 'agent' in forked && 'dispose' in forked) {
+        this.agents.trackAgentHandle(forked as Parameters<ApiSessionAgentController['trackAgentHandle']>[0])
+      }
     } catch (error) {
       throw new RemoteError(
         'gateway/internal',

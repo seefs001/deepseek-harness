@@ -37,6 +37,35 @@ interface Work {
   requestSignal: AbortSignal | undefined
 }
 
+function snapshotTailMessage<T>(message: T): T {
+  if (typeof message !== 'object' || message === null || Object.isFrozen(message)) return message
+  const copy = { ...(message as Record<string, unknown>) }
+  const content = copy.content
+  if (Array.isArray(content) && !Object.isFrozen(content)) {
+    const blocks = content as readonly unknown[]
+    copy.content = blocks.map((block): unknown => (
+      typeof block === 'object' && block !== null && !Object.isFrozen(block)
+        ? { ...(block as Record<string, unknown>) }
+        : block
+    ))
+  }
+  return copy as T
+}
+
+function snapshotRequestMessages(
+  messages: GenerateOptions['messages'],
+  prefixLength: number,
+): GenerateOptions['messages'] {
+  if (Object.isFrozen(messages)) return messages
+  if (prefixLength >= messages.length) return messages.slice()
+  const copy = messages.slice()
+  for (let index = prefixLength; index < copy.length; index++) {
+    const item = copy[index]
+    if (item !== undefined) copy[index] = snapshotTailMessage(item)
+  }
+  return copy
+}
+
 /** Combine unconsumed children once the level's elapsed-time threshold is reached. */
 function rollupBatch(
   reports: readonly IntervalReport[],
@@ -515,7 +544,9 @@ export function installReports(ctx: Context, config: Config, storage: TimelineSt
           const mismatch = request.messages.findIndex((message, index) => message !== messages[index])
           const prefixLength = mismatch < 0 ? request.messages.length : mismatch
           entry.snapshot = {
-            request: Object.isFrozen(request.messages) ? request : { ...request, messages: structuredClone(request.messages) },
+            request: Object.isFrozen(request.messages)
+              ? request
+              : { ...request, messages: snapshotRequestMessages(request.messages, prefixLength) },
             prefixLength,
             toolCount: stateOf(entry).toolCount,
             seq: Math.max(0, Number(entry.agent.session.seq) - 1),

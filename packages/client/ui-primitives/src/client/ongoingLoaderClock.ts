@@ -7,6 +7,9 @@ const PHASE_PROPERTY = '--dsh-state-dot-phase'
 /** Transient attribute whose stylesheet rule suspends the animation before it re-aligns. */
 const RESTART_ATTRIBUTE = 'data-state-dot-restart'
 
+/** Attribute pausing the spinner animation while the hosting document is hidden. */
+const PAUSED_ATTRIBUTE = 'data-state-dot-paused'
+
 /**
  * On-time window for the run started by the creation frame. Chromium reports
  * it 16.666–33.4 ms after a 60 Hz rAF timestamp; the remaining headroom only
@@ -79,15 +82,32 @@ export class OngoingLoaderClock {
     this.write(performance.now())
     this.element.addEventListener('animationstart', this.onStart)
     this.element.addEventListener('animationcancel', this.onCancel, true)
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', this.onVisibilityChange)
+      if (document.hidden) this.element.setAttribute(PAUSED_ATTRIBUTE, '')
+    }
     this.restoreOnFrame()
   }
 
-  /** Cancel owned frames and remove both listeners. Safe to call more than once. */
+  /** Cancel owned frames and remove listeners. Safe to call more than once. */
   stop(): void {
     if (this.anchorFrame !== 0) cancelAnimationFrame(this.anchorFrame)
     this.stopSampling()
     this.element.removeEventListener('animationstart', this.onStart)
     this.element.removeEventListener('animationcancel', this.onCancel, true)
+    if (typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', this.onVisibilityChange)
+    }
+    this.element.removeAttribute(PAUSED_ATTRIBUTE)
+  }
+
+  private readonly onVisibilityChange = (): void => {
+    if (typeof document !== 'undefined' && document.hidden) {
+      this.element.setAttribute(PAUSED_ATTRIBUTE, '')
+    } else {
+      this.element.removeAttribute(PAUSED_ATTRIBUTE)
+      this.write(performance.now())
+    }
   }
 
   private write(timelineMs: number): void {

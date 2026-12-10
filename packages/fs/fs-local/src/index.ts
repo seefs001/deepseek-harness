@@ -64,11 +64,28 @@ export class LocalFileSystem extends FileSystem {
     const root = directory ? path : dirname(path)
     const watcher = watch(root, {
       ignoreInitial: true, depth: 0,
-      ignored: entry => !directory && resolve(entry) !== root && resolve(entry) !== path,
+      ignored: (entry, stats) => {
+        if (!directory) return resolve(entry) !== root && resolve(entry) !== path
+        // Chokidar opens a separate file watcher (kqueue FD on macOS) for every
+        // unignored direct child file even at depth: 0. Ignore direct children
+        // once stats are known and rely on the root directory watcher's raw
+        // events below for direct-child create/modify/remove notifications.
+        return stats !== undefined && resolve(entry) !== root
+      },
     })
     watcher.on('all', (_event, entry) => {
       if (directory || resolve(entry) === path) changed()
     })
+    if (directory) {
+      watcher.on('raw', (_event, evPath, details) => {
+        const watchedPath = typeof details === 'object' && details !== null && 'watchedPath' in details
+          ? (details as { watchedPath?: unknown }).watchedPath
+          : undefined
+        if (typeof watchedPath !== 'string' || resolve(watchedPath) !== root) return
+        if (typeof evPath === 'string' && (evPath.includes('/') || evPath.includes('\\'))) return
+        changed()
+      })
+    }
     watcher.on('error', (error) => { changed(error instanceof Error ? error : new Error(String(error))) })
     try {
       await once(watcher, 'ready', { signal })

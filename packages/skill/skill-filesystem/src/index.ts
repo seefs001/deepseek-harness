@@ -12,8 +12,8 @@
  */
 
 import { access, lstat, readdir, readFile, realpath, stat } from 'node:fs/promises'
-import { unwatchFile, watchFile, type Stats } from 'node:fs'
-import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { unwatchFile, watch as watchDir, watchFile, type FSWatcher, type Stats } from 'node:fs'
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import type { EnvironmentRegistry } from '@deepseek-ai/dsh-environment'
 import { EnvironmentFiles } from '@deepseek-ai/dsh-fs-env'
@@ -46,6 +46,7 @@ const USER_AGENTS_RANK = 500
 const DEFAULT_WATCH_STABILITY_THRESHOLD_MS = 200
 const DEFAULT_WATCH_POLL_INTERVAL_MS = 100
 const DEFAULT_WATCH_MAX_PROJECTS = 128
+const ANCESTOR_FALLBACK_POLL_INTERVAL_MS = 300_000
 
 export const name = 'skill-filesystem'
 export const inject = ['skills']
@@ -327,10 +328,16 @@ interface WatchHandle {
   close(): Promise<void> | void
 }
 
+interface SharedAncestorWatcher {
+  readonly watcher: FSWatcher
+  readonly listeners: Set<(filename: string | null) => void>
+}
+
 /** Owns bounded host watchers while discovery and reads remain on the filesystem service. */
 class SkillWatchManager {
   private readonly roots = new Map<string, RootWatchState>()
   private readonly projects = new Map<string, Set<string>>()
+  private readonly ancestorWatchers = new Map<string, SharedAncestorWatcher>()
   private readonly lifecycle = new AbortController()
   private closing = false
   private invalidationQueued = false
@@ -395,6 +402,11 @@ class SkillWatchManager {
       state.watcher = undefined
       if (watcher !== undefined) await this.closeWatcher(watcher)
     }))
+    for (const shared of this.ancestorWatchers.values()) {
+      shared.listeners.clear()
+      shared.watcher.close()
+    }
+    this.ancestorWatchers.clear()
   }
 
   private async retainRoot(root: SkillRoot, owner: string): Promise<void> {
@@ -497,41 +509,128 @@ class SkillWatchManager {
   }
 
   private openAncestorWatcher(state: RootWatchState, mode: Extract<RootWatchMode, { kind: 'ancestor' }>): WatchHandle {
+    const expectedSegment = basename(mode.nextPath)
+    let closed = false
+    let probing = false
+    let pendingProbe = false
+    let transitioned = false
+
+    const triggerProbe = (): void => {
+      if (closed || transitioned) return
+      if (probing) {
+        pendingProbe = true
+        return
+      }
+      probing = true
+      void (async () => {
+        try {
+          const changed = await this.handleAncestorWatchEvent(state, mode)
+          if (changed) transitioned = true
+        } finally {
+          probing = false
+          // oxlint-disable-next-line typescript/no-unnecessary-condition -- close() or another event can race awaited probing
+          if (pendingProbe && !closed && !transitioned) {
+            pendingProbe = false
+            triggerProbe()
+          }
+        }
+      })()
+    }
+
+    let releaseNative: (() => void) | undefined
+    if (!this.config.usePolling) {
+      releaseNative = this.attachSharedAncestorWatcher(mode.anchor, (filename) => {
+        if (filename === null || filename === expectedSegment) triggerProbe()
+      })
+    }
+
+    const pollInterval = releaseNative === undefined
+      ? this.config.pollIntervalMs
+      : Math.max(this.config.pollIntervalMs, ANCESTOR_FALLBACK_POLL_INTERVAL_MS)
     const listener = (_current: Stats, _previous: Stats): void => {
-      void this.handleAncestorWatchEvent(state, mode)
+      triggerProbe()
     }
     watchFile(mode.nextPath, {
       persistent: false,
-      interval: this.config.pollIntervalMs,
+      interval: pollInterval,
     }, listener)
     return {
       mode,
       close() {
+        if (closed) return
+        closed = true
+        releaseNative?.()
         unwatchFile(mode.nextPath, listener)
       },
+    }
+  }
+
+  private attachSharedAncestorWatcher(
+    anchor: string,
+    onEvent: (filename: string | null) => void,
+  ): (() => void) | undefined {
+    let shared = this.ancestorWatchers.get(anchor)
+    if (shared === undefined) {
+      const listeners = new Set<(filename: string | null) => void>()
+      let watcher: FSWatcher
+      try {
+        watcher = watchDir(anchor, { persistent: false }, (_eventType, filename) => {
+          const name = typeof filename === 'string' ? filename : null
+          for (const listener of [...listeners]) listener(name)
+        })
+      } catch {
+        return undefined
+      }
+      const entry: SharedAncestorWatcher = { watcher, listeners }
+      watcher.on('error', () => {
+        if (this.ancestorWatchers.get(anchor) === entry) {
+          this.ancestorWatchers.delete(anchor)
+        }
+        entry.listeners.clear()
+        try {
+          watcher.close()
+        } catch {
+          // Best-effort close on broken native directory watcher; fallback poller remains active.
+        }
+      })
+      this.ancestorWatchers.set(anchor, entry)
+      shared = entry
+    }
+    shared.listeners.add(onEvent)
+    return () => {
+      const current = this.ancestorWatchers.get(anchor)
+      if (current !== shared) return
+      current.listeners.delete(onEvent)
+      if (current.listeners.size === 0) {
+        this.ancestorWatchers.delete(anchor)
+        current.watcher.close()
+      }
     }
   }
 
   private async handleAncestorWatchEvent(
     state: RootWatchState,
     mode: Extract<RootWatchMode, { kind: 'ancestor' }>,
-  ): Promise<void> {
+  ): Promise<boolean> {
     let current: RootWatchMode
     try {
       current = await resolveRootWatchMode(state.root.path, this.config.followSymlinks)
     } catch (error) {
       /* v8 ignore start -- Non-absence stat failures need a platform permission or I/O fault. */
       if (!this.closing && state.owners.size > 0) this.handleWatcherError(state, error)
-      return
+      return false
       /* v8 ignore stop */
     }
-    if (this.closing || state.owners.size === 0 || sameWatchMode(mode, current)) return
+    if (this.closing || state.owners.size === 0 || sameWatchMode(mode, current)) return false
     this.queueInvalidation()
     state.unhealthy = true
     this.scheduleRewatch(state)
+    return true
   }
 
   private async openRootWatcher(state: RootWatchState, mode: Extract<RootWatchMode, { kind: 'root' }>): Promise<WatchHandle> {
+    const anchor = resolve(mode.anchor)
+    const skipSystem = state.root.skipSystem === true
     const watcher = chokidar.watch(mode.anchor, {
       // Chokidar owns late native fs.watch errors only for persistent watchers;
       // this provider's effect explicitly closes every handle at teardown.
@@ -539,6 +638,22 @@ class SkillWatchManager {
       ignoreInitial: true,
       depth: 1,
       followSymlinks: this.config.followSymlinks,
+      ignored: (entryPath: string, stats?: Stats): boolean => {
+        const segments = containedSegments(anchor, resolve(entryPath))
+        if (segments === undefined || segments.length === 0) return false
+        if (skipSystem && segments[0] === '.system') return true
+        if (segments.length === 1) {
+          // Before stat, allow depth-1 entries so directories and symlinks can be probed;
+          // once stats are available, ignore non-Markdown regular files to avoid opening kqueue FDs.
+          if (stats === undefined) return false
+          if (stats.isDirectory() || stats.isSymbolicLink()) return false
+          return segments[0]?.endsWith('.md') !== true
+        }
+        if (segments.length === 2) {
+          return segments[1] !== 'SKILL.md'
+        }
+        return true
+      },
       atomic: true,
       awaitWriteFinish: {
         stabilityThreshold: this.config.stabilityThresholdMs,

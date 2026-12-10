@@ -4,7 +4,7 @@ import type {} from '@deepseek-ai/dsh-fs'
 import { randomUUID } from 'node:crypto'
 import { mkdir } from 'node:fs/promises'
 import type { Context } from '@deepseek-ai/cordis'
-import type { Agent, AgentOptions, AgentSetup } from '@deepseek-ai/dsh-agent'
+import type { Agent, AgentHandle, AgentOptions, AgentSetup } from '@deepseek-ai/dsh-agent'
 import type {} from '@deepseek-ai/dsh-agent-default-model'
 import { installModelSelection } from '@deepseek-ai/dsh-agent'
 import type {} from '@deepseek-ai/dsh-agent-preset-registry'
@@ -113,17 +113,41 @@ export function apiSessionSubagentOwnershipError(sessionId: SessionId): ApiSessi
   )
 }
 
-/** Owns every operation that may create, resume, or configure a Web Agent. */
+/** Idle duration after which a persisted, quiescent managed Agent returns to cold state. */
+const IDLE_AGENT_REAP_MS = 5 * 60_000
+
+/** Maximum number of idle managed Agents retained warm before LRU eviction. */
+const MAX_IDLE_AGENTS = 6
+
+/** Managed Agent handle plus last observed activity timestamp for idle reaping. */
+interface TrackedAgent {
+  readonly handle: AgentHandle
+  lastActiveAt: number
+  reaping: boolean
+}
+
+/** Owns every operation that may create, resume, configure, or idle-reap a Web Agent. */
 export class ApiSessionAgentController {
   private readonly resumes = new Map<SessionId, Promise<Agent>>()
   private readonly claims = new Map<SessionId, Promise<void>>()
   private readonly imageAdmissionChains = new WeakMap<Agent, Promise<void>>()
-
-  /** @param ctx - Host context carrying Agent, model, persistence, and Typert services. */
-  constructor(private readonly ctx: Context) {}
+  private readonly activeAdmissions = new Map<SessionId, number>()
+  private readonly managed = new Map<SessionId, TrackedAgent>()
+  private readonly activeReaps = new Map<SessionId, Promise<void>>()
+  private reapTimer: ReturnType<typeof setTimeout> | undefined
+  private disposed = false
 
   /**
-   * Configure Session and Agent lookups for Typert.
+   * @param ctx - Host context carrying Agent, model, persistence, and Typert services.
+   * @param isFollowed - Optional predicate identifying Sessions with an active follow stream (evicted after unfollowed idle Agents).
+   */
+  constructor(
+    private readonly ctx: Context,
+    private readonly isFollowed?: (sessionId: SessionId) => boolean,
+  ) {}
+
+  /**
+   * Configure Session and Agent lookups for Typert and install idle-Agent reaping.
    */
   initialize(): void {
     const ctx = this.ctx
@@ -142,6 +166,65 @@ export class ApiSessionAgentController {
       if ('error' in found) throw found.error
       return found.agent.ctx
     })
+    ctx.on('agent/status', ({ agent, status }) => {
+      this.touch(agent.id)
+      if (status === 'idle') {
+        this.evictOverflowIdle()
+        this.scheduleReap()
+      }
+    })
+    ctx.on('session/event', (session) => {
+      this.touch(session.id)
+    })
+    ctx.on('agent/disposed', ({ agent }) => {
+      const tracked = this.managed.get(agent.id)
+      if (tracked?.handle.agent === agent) {
+        this.managed.delete(agent.id)
+        if (this.managed.size === 0) this.clearReapTimer()
+      }
+    })
+    ctx.effect(() => async () => {
+      this.disposed = true
+      this.clearReapTimer()
+      this.managed.clear()
+      while (this.activeReaps.size > 0) {
+        await Promise.allSettled([...this.activeReaps.values()])
+      }
+    }, 'session-controller.agent-reaper')
+  }
+
+  /**
+   * Whether the idle reaper is currently returning this Session to cold persisted state.
+   * @param sessionId - Session identity whose disposal is being observed.
+   * @returns true while an idle-reap disposal is in progress for `sessionId`.
+   */
+  isReapingToCold(sessionId: SessionId): boolean {
+    return this.activeReaps.has(sessionId)
+  }
+
+  /**
+   * Register an owned Agent handle so idle timeout and LRU caps can return it to cold state.
+   * @param handle - owned Agent handle returned by `ctx.agents.create`, `resume`, or `createFromData`.
+   * @returns the live Agent carried by `handle`.
+   */
+  trackAgentHandle(handle: AgentHandle): Agent {
+    const { agent } = handle
+    const candidate: { readonly session?: Session } = agent
+    if (
+      !this.disposed
+      && candidate.session !== undefined
+      && typeof handle.dispose === 'function'
+      && !hasApiSessionSubagentOwner(candidate.session)
+    ) {
+      this.managed.set(agent.id, {
+        handle,
+        lastActiveAt: Date.now(),
+        reaping: false,
+      })
+      this.evictOverflowIdle(agent.id)
+      this.scheduleReap()
+    }
+    return agent
   }
 
   /**
@@ -166,6 +249,8 @@ export class ApiSessionAgentController {
     sessionId: SessionId,
     observation?: SessionObservation,
   ): Promise<ApiSessionAgentResult> {
+    const reaping = this.activeReaps.get(sessionId)
+    if (reaping !== undefined) await reaping
     const live = this.liveAgent(sessionId)
     if (live !== undefined) return live
     const attached = this.ctx.sessions.get(sessionId)
@@ -250,7 +335,19 @@ export class ApiSessionAgentController {
    * @returns the operation result or rejection.
    */
   serializeImageAdmission<Value>(agent: Agent, operation: () => Promise<Value>): Promise<Value> {
-    const result = (this.imageAdmissionChains.get(agent) ?? Promise.resolve()).then(operation)
+    this.touch(agent.id)
+    const run = async (): Promise<Value> => {
+      this.activeAdmissions.set(agent.id, (this.activeAdmissions.get(agent.id) ?? 0) + 1)
+      try {
+        return await operation()
+      } finally {
+        const remaining = (this.activeAdmissions.get(agent.id) ?? 1) - 1
+        if (remaining <= 0) this.activeAdmissions.delete(agent.id)
+        else this.activeAdmissions.set(agent.id, remaining)
+        this.touch(agent.id)
+      }
+    }
+    const result = (this.imageAdmissionChains.get(agent) ?? Promise.resolve()).then(run)
     this.imageAdmissionChains.set(agent, result.then(() => undefined, () => undefined))
     return result
   }
@@ -278,9 +375,11 @@ export class ApiSessionAgentController {
   private liveAgent(sessionId: SessionId): ApiSessionAgentResult | undefined {
     const agent = this.ctx.agents.get(sessionId)
     if (agent === undefined) return undefined
-    return hasApiSessionSubagentOwner(agent.session)
-      ? { error: apiSessionSubagentOwnershipError(sessionId) }
-      : { agent }
+    if (hasApiSessionSubagentOwner(agent.session)) {
+      return { error: apiSessionSubagentOwnershipError(sessionId) }
+    }
+    this.touch(sessionId)
+    return { agent }
   }
 
   private async resume(sessionId: SessionId, supplied?: SessionObservation): Promise<Agent> {
@@ -312,11 +411,11 @@ export class ApiSessionAgentController {
     if (published !== undefined && hasApiSessionSubagentOwner(published)) {
       throw new ApiSessionSubagentOwnership(sessionId)
     }
-    return (await this.ctx.agents.resume({
+    return this.trackAgentHandle(await this.ctx.agents.resume({
       resumeSessionId: sessionId,
       agentOptions: this.agentOptions(),
       setup: composition.setup,
-    })).agent
+    }))
   }
 
   private async inOrder<Value>(sessionId: SessionId, operation: () => Promise<Value>): Promise<Value> {
@@ -332,6 +431,8 @@ export class ApiSessionAgentController {
 
   /** @returns the reused Session, a new Session under `sessionId` when none is stored, or a new Session under a minted identity. */
   private async claim(sessionId: SessionId, request: ApiSessionCreateRequest): Promise<Agent> {
+    const reaping = this.activeReaps.get(sessionId)
+    if (reaping !== undefined) await reaping
     const attached = this.ctx.sessions.get(sessionId)
     const live = this.ctx.agents.get(sessionId)
     if (attached !== undefined && hasApiSessionSubagentOwner(attached)) {
@@ -366,11 +467,11 @@ export class ApiSessionAgentController {
     if (!reusable) return this.createMinted(request.cwd, composition)
     this.assertPresetApplicable(sessionId, request.agentPreset)
     try {
-      return (await this.ctx.agents.resume({
+      return this.trackAgentHandle(await this.ctx.agents.resume({
         resumeSessionId: sessionId,
         agentOptions: this.agentOptions(),
         setup: this.reuseSetup(composition),
-      })).agent
+      }))
     } catch (error: unknown) {
       if (error instanceof ApiSessionStartedSinceObserved) return this.createMinted(request.cwd, composition)
       if (!(error instanceof Error) || error.name !== 'SessionAlreadyOwnedError') throw error
@@ -387,6 +488,7 @@ export class ApiSessionAgentController {
     request: ApiSessionCreateRequest,
     composition: ApiSessionComposition,
   ): Promise<Agent | undefined> {
+    this.touch(live.id)
     if (!request.reusable(live.id) || !this.isBlank(live.session)) return undefined
     this.assertPresetApplicable(live.id, request.agentPreset)
     const current = this.presetForSession(live.session)
@@ -441,7 +543,7 @@ export class ApiSessionAgentController {
     } catch (error: unknown) {
       throw new Error(`failed to ensure project directory "${cwd}": ${String(error)}`, { cause: error })
     }
-    return (await this.ctx.agents.create({
+    return this.trackAgentHandle(await this.ctx.agents.create({
       sessionId,
       agentOptions: this.agentOptions(),
       meta: {
@@ -449,7 +551,7 @@ export class ApiSessionAgentController {
         ...(composition.agentPreset === undefined ? {} : { agentPreset: composition.agentPreset }),
       },
       setup: composition.setup,
-    })).agent
+    }))
   }
 
   /** The canonical spelling of a project directory, which new headers record; see SessionHeader.cwd. */
@@ -486,5 +588,102 @@ export class ApiSessionAgentController {
       throw new Error('api-session: Agent activation requires a projected Session observation')
     }
     return observation.projections.values.agentPreset ?? undefined
+  }
+
+  private touch(sessionId: SessionId): void {
+    const tracked = this.managed.get(sessionId)
+    if (tracked !== undefined) tracked.lastActiveAt = Date.now()
+  }
+
+  private clearReapTimer(): void {
+    if (this.reapTimer === undefined) return
+    clearTimeout(this.reapTimer)
+    this.reapTimer = undefined
+  }
+
+  private scheduleReap(): void {
+    if (this.disposed || this.managed.size === 0 || this.ctx.get('sessionPersistence') === undefined) {
+      this.clearReapTimer()
+      return
+    }
+    if (this.reapTimer !== undefined) return
+    let earliestDeadline = Number.POSITIVE_INFINITY
+    for (const entry of this.managed.values()) {
+      if (entry.reaping) continue
+      const due = entry.lastActiveAt + IDLE_AGENT_REAP_MS
+      if (due < earliestDeadline) earliestDeadline = due
+    }
+    if (!Number.isFinite(earliestDeadline)) return
+    const delayMs = Math.max(1_000, earliestDeadline - Date.now())
+    this.reapTimer = setTimeout(() => { this.reapIdleAgents() }, delayMs)
+    this.reapTimer.unref()
+  }
+
+  private reapIdleAgents(): void {
+    this.reapTimer = undefined
+    if (this.disposed) return
+    const now = Date.now()
+    for (const [sessionId, entry] of [...this.managed]) {
+      if (now - entry.lastActiveAt >= IDLE_AGENT_REAP_MS && this.canReap(sessionId, entry)) {
+        this.reapEntry(sessionId, entry)
+      }
+    }
+    this.evictOverflowIdle()
+    this.scheduleReap()
+  }
+
+  private evictOverflowIdle(excludeId?: SessionId): void {
+    if (this.disposed || this.managed.size <= MAX_IDLE_AGENTS) return
+    const eligible: Array<[SessionId, TrackedAgent]> = []
+    for (const [sessionId, entry] of this.managed) {
+      if (this.canReap(sessionId, entry)) eligible.push([sessionId, entry])
+    }
+    const overflow = eligible.length - MAX_IDLE_AGENTS
+    if (overflow <= 0) return
+    const candidates = eligible.filter(([sessionId]) => sessionId !== excludeId)
+    // Prefer evicting unfollowed Sessions before followed ones, oldest-idle first.
+    candidates.sort(([leftId, left], [rightId, right]) => {
+      const leftFollowed = this.isFollowed?.(leftId) === true ? 1 : 0
+      const rightFollowed = this.isFollowed?.(rightId) === true ? 1 : 0
+      if (leftFollowed !== rightFollowed) return leftFollowed - rightFollowed
+      return left.lastActiveAt - right.lastActiveAt
+    })
+    for (const [sessionId, entry] of candidates.slice(0, overflow)) {
+      this.reapEntry(sessionId, entry)
+    }
+  }
+
+  private canReap(sessionId: SessionId, entry: TrackedAgent): boolean {
+    if (this.disposed || entry.reaping) return false
+    if (this.ctx.get('sessionPersistence') === undefined) return false
+    if (this.claims.has(sessionId) || this.resumes.has(sessionId)) return false
+    if ((this.activeAdmissions.get(sessionId) ?? 0) > 0) return false
+    const { agent } = entry.handle
+    if (this.ctx.agents.get(sessionId) !== agent) return false
+    if (agent.status !== 'idle') return false
+    if (hasApiSessionSubagentOwner(agent.session)) return false
+    const inbox: Agent['inbox'] | undefined = (agent as { readonly inbox?: Agent['inbox'] }).inbox
+    if (inbox !== undefined && (inbox.nextTurn.length > 0 || inbox.nextStep.length > 0)) return false
+    const gateway = this.ctx.get('typertGateway')
+    if (gateway !== undefined && gateway.getPendingRemoteEvents().some(event => String(event.agentId) === sessionId)) {
+      return false
+    }
+    return true
+  }
+
+  private reapEntry(sessionId: SessionId, entry: TrackedAgent): void {
+    entry.reaping = true
+    this.managed.delete(sessionId)
+    const task = (async () => {
+      try {
+        await entry.handle.dispose()
+      } catch (error: unknown) {
+        this.ctx.logger.warn(`session-controller: idle agent reap failed for "${sessionId}": ${String(error)}`)
+      }
+    })()
+    this.activeReaps.set(sessionId, task)
+    void task.finally(() => {
+      if (this.activeReaps.get(sessionId) === task) this.activeReaps.delete(sessionId)
+    })
   }
 }

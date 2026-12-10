@@ -250,7 +250,8 @@ interface UnitCell {
  */
 interface Registration {
   readonly def: ErasedDefinition
-  readonly cells: WeakMap<ReadonlySessionData, UnitCell>
+  /** Unique dense index into each session's `UnitCell[]` table in `sessionCells`. */
+  readonly slot: number
   /**
    * Live registrants sharing this unit. `0` marks a released predecessor: only
    * `checkpoint()` reads its cells through the registry, while a retained handle
@@ -290,6 +291,13 @@ function cursorBefore(offset: SessionLogOffset): SessionSeqCursor {
  */
 export class SessionProjectionRegistry extends Service {
   private readonly registrations = new Map<string, Registration>()
+  /** Single per-session dense cell table indexed by `Registration.slot` (1 WeakMap lookup per event). */
+  private readonly sessionCells = new WeakMap<ReadonlySessionData, (UnitCell | undefined)[]>()
+  private nextSlot = 0
+  /** Active (`refs > 0`) registrations in registration order; rebuilt only on register/final-release. */
+  private activeRegistrations: Registration[] = []
+  /** Active wire registrations in registration order; rebuilt only on register/final-release. */
+  private activeWireRegistrations: Registration[] = []
   /** Stable summary key set; dropped whenever the key table changes. */
   private summaryKeySet: ReadonlySet<Extract<keyof SessionProjectionMap, string>> | undefined
   private readonly listeners = new Set<ProjectionChangeListener>()
@@ -305,15 +313,17 @@ export class SessionProjectionRegistry extends Service {
     super(ctx, 'sessionProjections')
     ctx.on('session/created', (session: Session) => {
       if (session.seq !== 0) return
+      const active = this.activeRegistrations
+      if (active.length === 0) return
       const view = session.readonlyView()
-      for (const registration of this.registrations.values()) {
-        if (registration.refs === 0) continue
-        if (registration.cells.has(view)) continue
-        registration.cells.set(view, {
+      const cells = this.cellsFor(view)
+      for (const registration of active) {
+        if (cells[registration.slot] !== undefined) continue
+        cells[registration.slot] = {
           state: registration.def.init(session.header, session.inheritedEventCount),
           observedSeq: -1,
           views: [undefined, undefined],
-        })
+        }
       }
     })
     ctx.on('session/event', (session: Session, event: SessionEvent) => {
@@ -417,9 +427,9 @@ export class SessionProjectionRegistry extends Service {
       const key = erased.key
       const existing = this.registrations.get(key)
       if (existing === undefined || existing.refs === 0) {
-        registration = { def: erased, cells: new WeakMap(), refs: 1 }
+        registration = { def: erased, slot: this.nextSlot++, refs: 1 }
         this.registrations.set(key, registration)
-        this.summaryKeySet = undefined
+        this.rebuildActiveLists()
       } else {
         if (existing.def.stateVersion !== erased.stateVersion) {
           throw new Error(`session projection key ${JSON.stringify(key)} is already registered at stateVersion ${String(existing.def.stateVersion)}; refusing to share it with stateVersion ${String(erased.stateVersion)}`)
@@ -433,7 +443,7 @@ export class SessionProjectionRegistry extends Service {
       return () => {
         registration.refs -= 1
         if (registration.refs === 0) {
-          this.summaryKeySet = undefined
+          this.rebuildActiveLists()
         }
       }
     }, 'sessionProjections.register()')
@@ -538,9 +548,7 @@ export class SessionProjectionRegistry extends Service {
   ): ProjectionSnapshot {
     const values: Record<string, unknown> = {}
     const selected = selectedKeys(keys)
-    for (const registration of this.registrations.values()) {
-      if (registration.refs === 0) continue
-      if (registration.def.wire === undefined) continue
+    for (const registration of this.activeWireRegistrations) {
       if (selected !== undefined && !selected.has(registration.def.key)) continue
       const cell = this.cellFor(registration, data)
       values[registration.def.key] = this.viewCell(registration, cell)
@@ -565,12 +573,11 @@ export class SessionProjectionRegistry extends Service {
     const values: Record<string, unknown> = {}
     let asOfSeq: SessionSeqCursor | undefined
     const selected = selectedKeys(keys)
-    const view = session.readonlyView()
-    for (const registration of this.registrations.values()) {
-      if (registration.refs === 0) continue
-      if (registration.def.wire === undefined) continue
+    const cells = this.sessionCells.get(session.readonlyView())
+    if (cells === undefined) return undefined
+    for (const registration of this.activeWireRegistrations) {
       if (selected !== undefined && !selected.has(registration.def.key)) continue
-      const cell = registration.cells.get(view)
+      const cell = cells[registration.slot]
       if (cell === undefined) continue
       values[registration.def.key] = this.viewCell(registration, cell)
       if (asOfSeq === undefined || cell.observedSeq < asOfSeq) {
@@ -597,8 +604,7 @@ export class SessionProjectionRegistry extends Service {
   /** Rebuild the summary key set from the current registrations. */
   private deriveSummaryKeys(): ReadonlySet<Extract<keyof SessionProjectionMap, string>> {
     const keys = new Set<Extract<keyof SessionProjectionMap, string>>()
-    for (const registration of this.registrations.values()) {
-      if (registration.refs === 0) continue
+    for (const registration of this.activeWireRegistrations) {
       if (registration.def.wire === undefined || !registration.def.wire.summary) continue
       keys.add(registration.def.key as Extract<keyof SessionProjectionMap, string>)
     }
@@ -627,15 +633,17 @@ export class SessionProjectionRegistry extends Service {
   checkpoint(session: Session): ProjectionCheckpoint {
     const rows: ProjectionCheckpoint = {}
     const view = session.readonlyView()
+    const existingCells = this.sessionCells.get(view)
     for (const registration of this.registrations.values()) {
       const cell = registration.refs === 0
-        ? registration.cells.get(view)
+        ? existingCells?.[registration.slot]
         : this.cellFor(registration, view)
       if (cell === undefined) continue
+      const state = cell.state
       rows[registration.def.key] = {
         ver: registration.def.stateVersion,
         seq: cell.observedSeq,
-        val: structuredClone(cell.state),
+        val: state === null || typeof state !== 'object' ? state : structuredClone(state),
       }
     }
     return rows
@@ -659,8 +667,7 @@ export class SessionProjectionRegistry extends Service {
    */
   restoreFloor(checkpoint: ProjectionCheckpoint): SessionLogOffset | undefined {
     let floor: number | undefined
-    for (const registration of this.registrations.values()) {
-      if (registration.refs === 0) continue
+    for (const registration of this.activeRegistrations) {
       const row = checkpoint[registration.def.key]
       const need = row !== undefined && row.ver === registration.def.stateVersion
         ? Math.max(row.seq + 1, 0)
@@ -687,10 +694,10 @@ export class SessionProjectionRegistry extends Service {
   ): Partial<SessionProjectionMap> {
     const values: Record<string, unknown> = {}
     const selected = selectedKeys(keys)
-    for (const registration of this.registrations.values()) {
-      if (registration.refs === 0) continue
+    for (const registration of this.activeWireRegistrations) {
       const def = registration.def
-      if (def.wire === undefined) continue
+      const wire = def.wire
+      if (wire === undefined) continue
       if (selected !== undefined && !selected.has(def.key)) continue
       const row = checkpoint[def.key]
       if (row === undefined || row.ver !== def.stateVersion) continue
@@ -700,7 +707,7 @@ export class SessionProjectionRegistry extends Service {
       } catch {
         continue
       }
-      values[def.key] = def.wire.viewSchema.parse(def.wire.view(state))
+      values[def.key] = wire.viewSchema.parse(wire.view(state))
     }
     return values
   }
@@ -743,8 +750,7 @@ export class SessionProjectionRegistry extends Service {
     const beforeBase = cursorBefore(baseSeq)
     const values: Record<string, unknown> = {}
     const refreshed: ProjectionCheckpoint = {}
-    for (const registration of this.registrations.values()) {
-      if (registration.refs === 0) continue
+    for (const registration of this.activeRegistrations) {
       const def = registration.def
       const row = checkpoint[def.key]
       const usable = row !== undefined
@@ -798,21 +804,22 @@ export class SessionProjectionRegistry extends Service {
   ): ProjectionSnapshot {
     const endSeq: SessionSeqCursor = events.at(-1)?.seq ?? cursorBefore(baseSeq)
     const view = viewOf(session)
-    let complete = true
-    for (const registration of this.registrations.values()) {
-      if (registration.refs === 0) continue
-      const current = registration.cells.get(view)
-      if (current?.observedSeq !== endSeq) {
-        complete = false
-        break
+    const active = this.activeRegistrations
+    const existingCells = this.sessionCells.get(view)
+    let complete = existingCells !== undefined
+    if (existingCells !== undefined) {
+      for (const registration of active) {
+        const current = existingCells[registration.slot]
+        if (current?.observedSeq !== endSeq) {
+          complete = false
+          break
+        }
       }
     }
-    if (complete) {
+    if (complete && existingCells !== undefined) {
       const values: Record<string, unknown> = {}
-      for (const registration of this.registrations.values()) {
-        if (registration.refs === 0) continue
-        if (registration.def.wire === undefined) continue
-        const current = registration.cells.get(view) as UnitCell
+      for (const registration of this.activeWireRegistrations) {
+        const current = existingCells[registration.slot] as UnitCell
         values[registration.def.key] = this.viewCell(registration, current)
       }
       return { asOfSeq: endSeq, values }
@@ -824,55 +831,86 @@ export class SessionProjectionRegistry extends Service {
       view.header,
       view.inheritedEventCount,
     )
-    for (const registration of this.registrations.values()) {
-      if (registration.refs === 0) continue
+    const cells = this.cellsFor(view)
+    for (const registration of active) {
       const row = restored.checkpoint[registration.def.key]
       /* v8 ignore next -- restore() writes a row for every registration in the same synchronous pass. */
       if (row === undefined) continue
-      const current = registration.cells.get(view)
+      const current = cells[registration.slot]
       if (current !== undefined && current.observedSeq > row.seq) continue
-      registration.cells.set(view, {
+      cells[registration.slot] = {
         state: row.val,
         observedSeq: row.seq,
         views: [undefined, undefined],
-      })
+      }
     }
     return restored.snapshot
   }
 
-  /** Materialize every registered unit cell at the Session's current cursor. */
-  private materializeCells(view: ReadonlySessionData): void {
+  /** Rebuild cached active registration arrays after registration or final release. */
+  private rebuildActiveLists(): void {
+    const active: Registration[] = []
+    const wire: Registration[] = []
     for (const registration of this.registrations.values()) {
       if (registration.refs === 0) continue
+      active.push(registration)
+      if (registration.def.wire !== undefined) wire.push(registration)
+    }
+    this.activeRegistrations = active
+    this.activeWireRegistrations = wire
+    this.summaryKeySet = undefined
+  }
+
+  /** Return or create the dense cell slot array for one session view. */
+  private cellsFor(view: ReadonlySessionData): (UnitCell | undefined)[] {
+    let cells = this.sessionCells.get(view)
+    if (cells === undefined) {
+      cells = []
+      this.sessionCells.set(view, cells)
+    }
+    return cells
+  }
+
+  /** Materialize every registered unit cell at the Session's current cursor. */
+  private materializeCells(view: ReadonlySessionData): void {
+    for (const registration of this.activeRegistrations) {
       this.cellFor(registration, view)
     }
   }
 
-  /** Fold one unit from init over `events`, producing a cell watermarked at the last folded event. */
-  private buildCell(
+  /** Fold one unit from init over committed events `[0, endExclusive)` directly via `eventAt`. */
+  private buildCellPrefix(
     def: ErasedDefinition,
-    header: SessionHeader,
-    inheritedEventCount: SessionLogOffset,
-    events: readonly SessionEvent[],
+    view: ReadonlySessionData,
+    endExclusive: number,
   ): UnitCell {
-    let state = def.init(header, inheritedEventCount)
-    for (const event of events) state = def.apply(state, event)
-    return { state, observedSeq: (events.at(-1)?.seq ?? -1), views: [undefined, undefined] }
+    let state = def.init(view.header, view.inheritedEventCount)
+    if (endExclusive <= 0) {
+      return { state, observedSeq: -1, views: [undefined, undefined] }
+    }
+    for (let seq = 0; seq < endExclusive; seq++) {
+      const event = view.eventAt(SessionSeq(seq))
+      /* v8 ignore next 3 -- endExclusive never exceeds the committed log, whose seqs are contiguous by the Session invariant. */
+      if (event === undefined || event.seq !== seq) {
+        throw new Error(`session projection ${JSON.stringify(def.key)} cannot advance across missing seq ${String(seq)}`)
+      }
+      state = def.apply(state, event)
+    }
+    return { state, observedSeq: SessionSeq(endExclusive - 1), views: [undefined, undefined] }
   }
 
   /** Read (or lazily build, folding the full in-memory log) one unit's cell. */
   private cellFor(registration: Registration, view: ReadonlySessionData): UnitCell {
-    let cell = registration.cells.get(view)
+    const cells = this.cellsFor(view)
+    let cell = cells[registration.slot]
     if (cell === undefined) {
-      cell = this.buildCell(
-        registration.def,
-        view.header,
-        view.inheritedEventCount,
-        view.snapshotEvents(),
-      )
-      registration.cells.set(view, cell)
+      cell = this.buildCellPrefix(registration.def, view, view.seq)
+      cells[registration.slot] = cell
     } else {
-      this.advanceCell(registration.def, cell, view, cursorBefore(view.seq))
+      const throughSeq = cursorBefore(view.seq)
+      if (cell.observedSeq < throughSeq) {
+        this.advanceCell(registration.def, cell, view, throughSeq)
+      }
     }
     return cell
   }
@@ -908,37 +946,32 @@ export class SessionProjectionRegistry extends Service {
    * the changes collected before the throw, and the error then propagates.
    */
   private drive(session: Session, event: SessionEvent): void {
+    const registrations = this.activeRegistrations
+    if (registrations.length === 0) return
     const observed = this.listeners.size > 0 || this.eventListeners.size > 0
-    const changes: { key: Extract<keyof SessionProjectionMap, string>; val: unknown }[] = []
     const view = session.readonlyView()
+    const cells = this.cellsFor(view)
+    const seq = event.seq
+    const prevSeq = seq - 1
+    let changes: { key: Extract<keyof SessionProjectionMap, string>; val: unknown }[] | undefined
     try {
-      for (const registration of this.registrations.values()) {
-        if (registration.refs === 0) continue
-        let cell = registration.cells.get(view)
-        if (cell !== undefined && cell.observedSeq >= event.seq) continue
+      for (const registration of registrations) {
+        const slot = registration.slot
+        let cell = cells[slot]
+        if (cell !== undefined && cell.observedSeq >= seq) continue
         if (cell === undefined) {
           // Late build mid-stream: fold history before this event (seq = log
-          // index, so the prefix slice is exact), then take the normal gate.
-          cell = this.buildCell(
-            registration.def,
-            session.header,
-            session.inheritedEventCount,
-            view.snapshotEvents(SessionLogOffset(0), SessionLogOffset(event.seq)),
-          )
-          registration.cells.set(view, cell)
-        } else {
-          this.advanceCell(
-            registration.def,
-            cell,
-            view,
-            event.seq === 0 ? -1 : SessionSeq(event.seq - 1),
-          )
+          // index, so the prefix range is exact), then take the normal gate.
+          cell = this.buildCellPrefix(registration.def, view, seq)
+          cells[slot] = cell
+        } else if (cell.observedSeq < prevSeq) {
+          this.advanceCell(registration.def, cell, view, SessionSeq(prevSeq))
         }
         const previousState = cell.state
         const next = registration.def.apply(previousState, event)
         const changed = !Object.is(next, previousState)
         cell.state = next
-        cell.observedSeq = event.seq
+        cell.observedSeq = seq
         const wire = registration.def.wire
         if (changed && wire !== undefined) {
           const views = cell.views
@@ -948,9 +981,9 @@ export class SessionProjectionRegistry extends Service {
             if (!Object.is(views[0], views[1])) {
               const key = registration.def.key as Extract<keyof SessionProjectionMap, string>
               const value = wire.viewSchema.parse(views[1])
-              changes.push({ key, val: value })
+              ;(changes ??= []).push({ key, val: value })
               for (const listener of this.listeners) {
-                listener(session, key, value, event.seq)
+                listener(session, key, value, seq)
               }
             }
           } else {
@@ -961,9 +994,9 @@ export class SessionProjectionRegistry extends Service {
         // value for the next state change.
       }
     } finally {
-      if (changes.length > 0) {
+      if (changes !== undefined) {
         for (const listener of this.eventListeners) {
-          listener(session, changes, event.seq)
+          listener(session, changes, seq)
         }
       }
     }

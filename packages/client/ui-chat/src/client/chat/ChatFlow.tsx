@@ -80,6 +80,7 @@ export const ChatFlow = memo(function ChatFlow({
     else if (isTranscriptEcho(item)) openingRows.push(row)
     else pendingRows.push(row)
   }
+  const hasEchoBeforeRunning = leadingRows.length > 0 || openingRows.length > 0
   const tail = entries.at(-1)
   const node = tail?.kind === 'node' ? nodeStore.get(tail.key) : undefined
   // An empty opening control follows the echoes that lead its Turn.
@@ -88,13 +89,37 @@ export const ChatFlow = memo(function ChatFlow({
     && node.location.turn.status === 'open' && node.location.turn.turn !== lastInputTurn) {
     rows.splice(rows.length - 1, 0, ...leadingRows.splice(0))
   }
+  let showRunningDivider = false
+  if ((running || holding) && !hasEchoBeforeRunning) {
+    for (let index = entries.length - 1; index >= 0; index -= 1) {
+      const entry = entries[index]
+      if (entry === undefined) continue
+      if (entry.kind === 'group') {
+        showRunningDivider = true
+        break
+      }
+      const item = nodeStore.get(entry.key)
+      if (item === undefined) continue
+      if (item.kind === 'turn-process'
+        && (item.location.kind === 'turn' || item.location.kind === 'step')
+        && item.location.turn.status === 'open') {
+        continue
+      }
+      if (item.kind === 'user' || item.kind === 'steering' || item.kind === 'turn-trigger') {
+        showRunningDivider = false
+        break
+      }
+      showRunningDivider = true
+      break
+    }
+  }
   // Rows enter before the keyed status and echoes after it, so React never moves its DOM node. The
   // running bit and the Turn's end arrive separately: after the bit clears, an open latest Turn keeps
   // the status slot (hidden) until its actions row takes the slot in the same commit.
   return [
     ...rows, ...leadingRows, ...openingRows,
     ...running || holding ? [<RunningStatus key="running" startTime={runningStartTime} paused={disconnected}
-      holding={holding} t={t} />] : [],
+      holding={holding} showDivider={showRunningDivider} t={t} />] : [],
     ...pendingRows,
   ]
 })

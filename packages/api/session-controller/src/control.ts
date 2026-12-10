@@ -10,8 +10,12 @@ import type {
   SessionControlFrame,
   SessionProjectionBaseline,
   SessionProjectionUpdate,
+  SessionProjectionValue,
   SessionProjectionValues,
 } from './types.ts'
+
+/** Maximum uncoalesced projection frames buffered for one slow control stream before coalescing by (sessionId, key). */
+const COALESCE_HIGH_WATER_MARK = 64
 
 /** Owns the Host-wide Session control stream. */
 export class SessionControlController {
@@ -20,13 +24,34 @@ export class SessionControlController {
   /** @param ctx - Host context carrying live Agent and projection services. */
   constructor(private readonly ctx: Context) {
     ctx.sessionProjections.onEventChanged((session, changes, seq) => {
-      this.broadcast({
+      if (this.streams.size === 0) return
+      const summaryKeys = this.ctx.sessionProjections.summaryKeys()
+      const allSummary = changes.every(change => summaryKeys.has(change.key))
+      const summaryChanges = allSummary ? changes : changes.filter(change => summaryKeys.has(change.key))
+      const fullFrame: SessionControlFrame = {
         type: 'projection',
         sessionId: session.id,
         seq,
         // Every projection definition validates its value before change publication.
         changes: changes as SessionProjectionUpdate['changes'],
-      })
+      }
+      const summaryFrame: SessionControlFrame | undefined = summaryChanges.length === 0
+        ? undefined
+        : allSummary
+          ? fullFrame
+          : {
+            type: 'projection',
+            sessionId: session.id,
+            seq,
+            changes: summaryChanges as SessionProjectionUpdate['changes'],
+          }
+      for (const stream of this.streams) {
+        if (stream.includesDetail(session.id)) {
+          stream.push(fullFrame)
+        } else if (summaryFrame !== undefined) {
+          stream.push(summaryFrame)
+        }
+      }
     })
     ctx.effect(() => () => {
       for (const stream of this.streams) stream.end()
@@ -37,11 +62,15 @@ export class SessionControlController {
   /**
    * Open one generation of Host-wide live control state.
    * @param signal - Remote stream cancellation.
-   * @returns one complete baseline followed by live replacement frames.
+   * @param includeDetailFor - Optional predicate for Sessions whose detail projections this consumer actively follows.
+   * @returns one complete summary baseline followed by live replacement frames.
    */
-  async *control(signal: AbortSignal): AsyncIterable<SessionControlFrame> {
+  async *control(
+    signal: AbortSignal,
+    includeDetailFor?: (sessionId: SessionId) => boolean,
+  ): AsyncIterable<SessionControlFrame> {
     signal.throwIfAborted()
-    const queue = new ControlQueue()
+    const queue = new ControlQueue(includeDetailFor)
     this.streams.add(queue)
     try {
       yield { type: 'baseline', value: this.baseline() }
@@ -62,9 +91,10 @@ export class SessionControlController {
   private projectionBaseline(
     sessions: readonly Session[],
   ): Readonly<Record<SessionId, SessionProjectionBaseline>> {
+    const summaryKeys = this.ctx.sessionProjections.summaryKeys()
     const blocks = Object.create(null) as Record<SessionId, SessionProjectionBaseline>
     for (const session of sessions) {
-      const snapshot = this.ctx.sessionProjections.snapshot(session)
+      const snapshot = this.ctx.sessionProjections.snapshot(session, summaryKeys)
       blocks[session.id] = {
         asOfSeq: snapshot.asOfSeq,
         // Every projection definition validates its value before snapshot publication.
@@ -73,20 +103,42 @@ export class SessionControlController {
     }
     return blocks
   }
+}
 
-  private broadcast(frame: SessionControlFrame): void {
-    for (const stream of this.streams) stream.push(frame)
-  }
+interface CoalescedProjectionEntry {
+  seq: number
+  readonly changes: Map<string, SessionProjectionValue>
 }
 
 class ControlQueue {
   private readonly buffer = new Deque<SessionControlFrame>()
+  private readonly coalesced = new Map<SessionId, CoalescedProjectionEntry>()
   private wake: (() => void) | undefined
   private done = false
 
+  constructor(private readonly includeDetailFor?: (sessionId: SessionId) => boolean) {}
+
+  includesDetail(sessionId: SessionId): boolean {
+    return this.includeDetailFor?.(sessionId) === true
+  }
+
   push(frame: SessionControlFrame): void {
     if (this.done) return
-    this.buffer.pushBack(frame)
+    if (frame.type === 'projection' && (this.coalesced.size > 0 || this.buffer.size >= COALESCE_HIGH_WATER_MARK)) {
+      let pending = this.coalesced.get(frame.sessionId)
+      if (pending === undefined) {
+        pending = { seq: frame.seq, changes: new Map() }
+        this.coalesced.set(frame.sessionId, pending)
+      }
+      if (frame.seq >= pending.seq) {
+        pending.seq = frame.seq
+        for (const change of frame.changes) {
+          pending.changes.set(change.key, change.val)
+        }
+      }
+    } else {
+      this.buffer.pushBack(frame)
+    }
     const wake = this.wake
     this.wake = undefined
     wake?.()
@@ -100,19 +152,38 @@ class ControlQueue {
     wake?.()
   }
 
+  private popNext(): SessionControlFrame | undefined {
+    const buffered = this.buffer.popFront()
+    if (buffered !== undefined) return buffered
+    const next = this.coalesced.entries().next()
+    if (next.done) return undefined
+    const [sessionId, entry] = next.value
+    this.coalesced.delete(sessionId)
+    return {
+      type: 'projection',
+      sessionId,
+      seq: entry.seq,
+      changes: [...entry.changes].map(([key, val]) => ({ key, val })),
+    }
+  }
+
   async *iterate(signal: AbortSignal): AsyncIterable<SessionControlFrame> {
     const onAbort = (): void => { this.end() }
     signal.addEventListener('abort', onAbort, { once: true })
     try {
       while (!this.done && !signal.aborted) {
-        const frame = this.buffer.popFront()
+        const frame = this.popNext()
         if (frame !== undefined) {
           yield frame
           continue
         }
         await new Promise<void>((resolve) => { this.wake = resolve })
       }
-      while (this.buffer.size > 0 && !signal.aborted) yield this.buffer.popFront() as SessionControlFrame
+      while (!signal.aborted) {
+        const frame = this.popNext()
+        if (frame === undefined) break
+        yield frame
+      }
     } finally {
       signal.removeEventListener('abort', onAbort)
       this.end()

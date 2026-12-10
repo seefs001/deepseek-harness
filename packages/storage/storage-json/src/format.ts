@@ -92,13 +92,18 @@ export function parse(text: string, descriptor: KvUnitDescriptor): UnitState {
 
 /**
  * Serialize one per-record document: the unit's version stamp plus the
- * record value, pretty-printed like the whole-unit document.
+ * record value. Defaults to pretty-printed JSON; pass `compact: true` for
+ * derived caches that trade whitespace legibility for smaller files and faster parses.
  * @param version - Unit format version, stamped into the header.
  * @param value - The record value (or the global singleton value).
- * @returns pretty-printed JSON document with a trailing newline.
+ * @param compact - Omit 2-space indentation when `true`.
+ * @returns JSON document with a trailing newline.
  */
-export function serializeRecord(version: number, value: unknown): string {
-  return `${JSON.stringify({ version, record: value }, null, 2)}\n`
+export function serializeRecord(version: number, value: unknown, compact = false): string {
+  const body = compact
+    ? JSON.stringify({ version, record: value })
+    : JSON.stringify({ version, record: value }, null, 2)
+  return `${body}\n`
 }
 
 /**

@@ -88,6 +88,10 @@
   animation-name: none;
 }
 
+.spinner[data-state-dot-paused] .spinnerArc {
+  animation-play-state: paused;
+}
+
 @media (forced-colors: active) {
   /* With forced colours the arc keeps its painted top quarter in the system
    * foreground and its three unpainted borders transparent, so rotation stays

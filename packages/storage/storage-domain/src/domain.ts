@@ -150,6 +150,13 @@ interface TableHost {
 
 const noop = () => {}
 
+/** Optional per-table bounded-cache wiring when backed by synchronous medium point reads. */
+export interface BoundedTableConfig {
+  readonly maxCachedRecords: number
+  readonly presentKeys: Set<string>
+  readonly parseValue: (raw: unknown) => unknown
+}
+
 /**
  * The single domain implementation behind the {@link Domain} interface. The
  * facility constructs it from a validated `loadAll` snapshot and erases it to
@@ -184,6 +191,7 @@ export class DomainImpl {
    * when the medium held none; `undefined` when the spec declares no global.
    * @param onClosed - Facility hook run once after teardown completes; frees
    * the domain name for a later open.
+   * @param boundedTables - Optional per-table LRU cache settings when the unit supports synchronous point reads.
    */
   constructor(
     private readonly ctx: Context,
@@ -192,6 +200,7 @@ export class DomainImpl {
     records: Map<string, Map<string, unknown>>,
     globalValue: unknown,
     private readonly onClosed: () => void,
+    boundedTables?: ReadonlyMap<string, BoundedTableConfig>,
   ) {
     this.name = spec.name
     const host: TableHost = {
@@ -202,7 +211,7 @@ export class DomainImpl {
       emitChanged: (change) => { this.emitChanged(change) },
     }
     for (const [table, tableRecords] of records) {
-      this.tables.set(table, new KvTableImpl(host, table, tableRecords))
+      this.tables.set(table, new KvTableImpl(host, table, tableRecords, boundedTables?.get(table)))
     }
     if (spec.global !== undefined) {
       this.globalValue = globalValue
@@ -313,38 +322,48 @@ export class DomainImpl {
   }
 }
 
-/** Table handle bound to one in-memory record map and its domain's write chain. */
+/** Table handle bound to one in-memory record map (or bounded LRU over synchronous point reads) and its domain's write chain. */
 class KvTableImpl<K extends string, V> implements KvTable<K, V> {
   constructor(
     private readonly host: TableHost,
     private readonly tableName: string,
     private readonly records: Map<string, unknown>,
+    private readonly bounded?: BoundedTableConfig,
   ) {}
 
   get(key: K): V | undefined {
     this.host.assertReadable()
-    return this.records.get(key) as V | undefined
+    return this.readCurrent(key)
   }
 
   entries(): IterableIterator<[K, V]> {
     this.host.assertReadable()
-    return ([...this.records.entries()] as [K, V][])[Symbol.iterator]()
+    if (this.bounded === undefined) {
+      return ([...this.records.entries()] as [K, V][])[Symbol.iterator]()
+    }
+    const snapshot: [K, V][] = []
+    for (const key of this.bounded.presentKeys) {
+      const value = this.readCurrent(key as K)
+      if (value !== undefined) snapshot.push([key as K, value])
+    }
+    return snapshot[Symbol.iterator]()
   }
 
   keys(): IterableIterator<K> {
     this.host.assertReadable()
-    return ([...this.records.keys()] as K[])[Symbol.iterator]()
+    const source = this.bounded === undefined ? this.records.keys() : this.bounded.presentKeys.keys()
+    return ([...source] as K[])[Symbol.iterator]()
   }
 
   get size(): number {
     this.host.assertReadable()
-    return this.records.size
+    return this.bounded === undefined ? this.records.size : this.bounded.presentKeys.size
   }
 
   put(key: K, value: V): Promise<void> {
     return this.host.enqueue(async () => {
       await this.host.unit.putRecord(this.tableName, key, value)
-      this.records.set(key, value)
+      this.writeCache(key, value)
       this.emitPut(key, value)
     })
   }
@@ -353,9 +372,9 @@ class KvTableImpl<K extends string, V> implements KvTable<K, V> {
     return this.host.enqueue(async () => {
       // Existence is decided at this job's chain slot, not at call time: an
       // earlier queued put of the same key makes this delete observe it.
-      if (!this.records.has(key)) return false
+      if (!this.hasKey(key)) return false
       await this.host.unit.deleteRecord(this.tableName, key)
-      this.records.delete(key)
+      this.deleteCache(key)
       this.emitDeleted(key)
       return true
     })
@@ -365,12 +384,12 @@ class KvTableImpl<K extends string, V> implements KvTable<K, V> {
     return this.host.enqueue(async () => {
       // Existence and the backend write happen at this job's chain slot, so an
       // earlier queued put of a key is observed and the batch is one unit call.
-      const present = [...new Set(keys)].filter(key => this.records.has(key))
+      const present = [...new Set(keys)].filter(key => this.hasKey(key))
       if (present.length === 0) return 0
       await this.host.unit.deleteRecords(this.tableName, present)
       // Memory reaches the committed batch state before the first listener runs,
       // so every `domain/changed` observes the same removed set as the medium.
-      for (const key of present) this.records.delete(key)
+      for (const key of present) this.deleteCache(key)
       for (const key of present) this.emitDeleted(key)
       return present.length
     })
@@ -378,18 +397,75 @@ class KvTableImpl<K extends string, V> implements KvTable<K, V> {
 
   update(key: K, fn: (current: V) => V): Promise<V> {
     return this.host.enqueue(async () => {
-      if (!this.records.has(key)) {
+      if (!this.hasKey(key)) {
         throw new DomainError(
           'missing-key',
           `domain '${this.host.domainName}' table '${this.tableName}' has no record '${key}' to update`,
         )
       }
-      const next = fn(this.records.get(key) as V)
+      const current = this.readCurrent(key)
+      if (current === undefined) {
+        throw new DomainError(
+          'missing-key',
+          `domain '${this.host.domainName}' table '${this.tableName}' has no record '${key}' to update`,
+        )
+      }
+      const next = fn(current)
       await this.host.unit.putRecord(this.tableName, key, next)
-      this.records.set(key, next)
+      this.writeCache(key, next)
       this.emitPut(key, next)
       return next
     })
+  }
+
+  private hasKey(key: string): boolean {
+    return this.bounded === undefined ? this.records.has(key) : this.bounded.presentKeys.has(key)
+  }
+
+  private readCurrent(key: K): V | undefined {
+    const bounded = this.bounded
+    if (bounded === undefined) return this.records.get(key) as V | undefined
+    if (!bounded.presentKeys.has(key)) return undefined
+    if (this.records.has(key)) {
+      const cached = this.records.get(key) as V
+      this.records.delete(key)
+      this.records.set(key, cached)
+      return cached
+    }
+    const raw = this.host.unit.readRecordSync?.(this.tableName, key)
+    if (raw === undefined) return undefined
+    let parsed: V
+    try {
+      parsed = bounded.parseValue(raw) as V
+    } catch {
+      return undefined
+    }
+    this.cacheLru(key, parsed, bounded.maxCachedRecords)
+    return parsed
+  }
+
+  private writeCache(key: string, value: unknown): void {
+    if (this.bounded === undefined) {
+      this.records.set(key, value)
+      return
+    }
+    this.bounded.presentKeys.add(key)
+    this.cacheLru(key, value, this.bounded.maxCachedRecords)
+  }
+
+  private deleteCache(key: string): void {
+    this.records.delete(key)
+    this.bounded?.presentKeys.delete(key)
+  }
+
+  private cacheLru(key: string, value: unknown, limit: number): void {
+    this.records.delete(key)
+    this.records.set(key, value)
+    while (this.records.size > limit) {
+      const oldest = this.records.keys().next().value
+      if (oldest === undefined) break
+      this.records.delete(oldest)
+    }
   }
 
   private emitPut(key: K, value: V): void {
