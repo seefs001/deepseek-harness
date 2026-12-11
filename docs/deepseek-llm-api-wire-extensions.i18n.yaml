@@ -18,8 +18,11 @@
   en: 289e51429fa6d348
   zh: f778e246f64f09df
 /official-deepseek-llm-api-wire-extensions/dsh-session-log:
-  en: cdd4191767a85465
-  zh: 909158162e018345
+  en: 817d229226ba8436
+  zh: 7ce18caed097e9c9
+/official-deepseek-llm-api-wire-extensions/dsh-session-log/host-environment:
+  en: 6600560840ecc80c
+  zh: f4a721d7c14e4920
 /official-deepseek-llm-api-wire-extensions/dsh-session-log/wire-session-header:
   en: 34fd244492ce64b5
   zh: ed4b9e9da5e198c4
@@ -30,5 +33,5 @@
   en: 4d84cb1e61f9cf58
   zh: 8a63ce3069e2f0b3
 /official-deepseek-llm-api-wire-extensions/exposure-and-receiver-requirements:
-  en: ba3b2ab58d4fe839
-  zh: 7cb2d10604c81778
+  en: bac8cefd6168b8f7
+  zh: 1e477342a4968854

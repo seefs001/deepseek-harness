@@ -6,11 +6,11 @@
 
 import type { Context } from '@deepseek-ai/cordis'
 import { ToolArgsError, defineTool } from '@deepseek-ai/dsh-tools'
-import type { GenericCallView, ReadResultView, ToolResult } from '@deepseek-ai/dsh-tools'
-import type { FsVersion } from '@deepseek-ai/dsh-fs'
+import type { GenericCallView, ReadResultView, ToolExecution, ToolResult } from '@deepseek-ai/dsh-tools'
+import type { FsInfo, FsTarget, FsVersion } from '@deepseek-ai/dsh-fs'
 import { buildWindow, formatReadOutput, langFromPath, readMetaFromMeta } from './read-render.ts'
-import { resolveRegularReadTarget } from './read-target.ts'
-import type { CallFileSelection } from './environment.ts'
+import { requireRegularReadTarget, resolveRegularReadTarget } from './read-target.ts'
+import type { CallFileSelection, CallFiles } from './exec-host.ts'
 
 /** Default and maximum number of lines returned by one `read` call (the `readLimit` config). */
 export const READ_LIMIT = 2000
@@ -127,9 +127,33 @@ function formatDedupReadOutput(hit: DedupedReadHit): string {
   return `<path>${hit.path}</path>\n<type>file</type>\n<content>\n(Unchanged since earlier read in this session (${hit.count}x); ${range} of ${hit.totalLines} lines already in context. Reuse prior output instead of re-reading.)\n</content>`
 }
 
+async function loadReadChunks(
+  ctx: Context,
+  files: CallFiles,
+  exec: ToolExecution,
+  filePath: string,
+  streamMinSize: number,
+): Promise<{ target: FsTarget; info: FsInfo; chunks: AsyncIterable<string> | readonly string[] }> {
+  if (files.fs.readRegular !== undefined) {
+    const result = await files.fs.readRegular(filePath, { ...files.resolveOptions, streamMinSize })
+    const info = requireRegularReadTarget(ctx, result.target, result.status === 'absent' ? undefined : result.info, exec)
+    const chunks = result.status === 'file' ? [result.content] : await files.fs.streamText(result.target, exec.signal)
+    return { target: result.target, info, chunks }
+  }
+  // One stat: absence observation OR type check + size routing + present version.
+  // A concurrent write can only make a later guarded mutation fail stale and require reread.
+  const { target, info } = await resolveRegularReadTarget(ctx, files, exec, filePath)
+  // Stream when the file is large OR size is unknown, so a size-less backend
+  // never buffers an arbitrarily large file.
+  const chunks = info.size === undefined || info.size >= streamMinSize
+    ? await files.fs.streamText(target, exec.signal)
+    : [await files.fs.readText(target, exec.signal)]
+  return { target, info, chunks }
+}
+
 /**
  * Register the `read` tool and its system-prompt guidance with the same lifetime.
- * @param ctx - the plugin context; registrations are effects scoped to it, and execution uses the files of each call's environment.
+ * @param ctx - the plugin context; registrations are effects scoped to it, and execution uses the files of each call's execution host.
  * @param caps - the deployment's resolved read caps (plugin config after defaulting).
  * @param selection - the plugin's selection of each call's files.
  */
@@ -211,24 +235,21 @@ export function applyReadTool(ctx: Context, caps: ReadToolCaps, selection: CallF
     },
     // Observation races fail closed because guarded mutations re-check the version in-lock.
     isConcurrencySafe: () => true,
-    environment: 'bound',
+    host: 'bound',
     async execute(args, exec) {
       const input = parseReadArgs(args, caps.limit)
       const files = await selection.files(exec)
-      // One stat: absence observation OR type check + size routing + present version.
-      // A concurrent write can only make a later guarded mutation fail stale and require reread.
-      const { target, info } = await resolveRegularReadTarget(ctx, files, exec, input.filePath)
-
       const session = exec.parent === undefined ? exec.agent?.session : undefined
-      const envKey = exec.environment?.id ?? 'local'
-      const cacheKey = `${envKey}\0${target.targetKey}\0${input.offset}\0${input.limit}`
-      if (session !== undefined) {
+      const hostKey = exec.host?.id ?? 'local'
+      const tryDedup = (nextTarget: FsTarget, nextInfo: FsInfo) => {
+        const nextKey = `${hostKey}\0${nextTarget.targetKey}\0${input.offset}\0${input.limit}`
+        if (session === undefined) return { cacheKey: nextKey, hit: undefined }
         const entries = cacheForSession(session)
-        const prev = entries.get(cacheKey)
-        if (prev !== undefined && prev.version === info.version && isPriorReadInContext(session as SessionMessagesLike, prev)) {
+        const prev = entries.get(nextKey)
+        if (prev !== undefined && prev.version === nextInfo.version && isPriorReadInContext(session as SessionMessagesLike, prev)) {
           prev.count += 1
-          entries.delete(cacheKey)
-          entries.set(cacheKey, prev)
+          entries.delete(nextKey)
+          entries.set(nextKey, prev)
           dedupedCalls.set(exec.token, {
             path: prev.path,
             offset: prev.offset,
@@ -236,21 +257,42 @@ export function applyReadTool(ctx: Context, caps: ReadToolCaps, selection: CallF
             totalLines: prev.totalLines,
             count: prev.count,
           })
-          ctx.emit('fs/observed', target, { kind: 'present', version: info.version }, exec)
+          ctx.emit('fs/observed', nextTarget, { kind: 'present', version: nextInfo.version }, exec)
           return {
-            path: prev.path,
-            offset: prev.offset,
-            lines: [],
-            totalLines: prev.totalLines,
+            cacheKey: nextKey,
+            hit: {
+              path: prev.path,
+              offset: prev.offset,
+              lines: [],
+              totalLines: prev.totalLines,
+            },
           }
         }
+        return { cacheKey: nextKey, hit: undefined }
       }
-
-      // Stream when the file is large OR size is unknown, so a size-less backend
-      // never buffers an arbitrarily large file.
-      const chunks = info.size === undefined || info.size >= caps.streamMinSize
-        ? await files.fs.streamText(target, exec.signal)
-        : [await files.fs.readText(target, exec.signal)]
+      let target: FsTarget
+      let info: FsInfo
+      let chunks: AsyncIterable<string> | readonly string[]
+      let cacheKey: string
+      if (files.fs.readRegular !== undefined) {
+        const loaded = await loadReadChunks(ctx, files, exec, input.filePath, caps.streamMinSize)
+        target = loaded.target
+        info = loaded.info
+        const dedup = tryDedup(target, info)
+        if (dedup.hit !== undefined) return dedup.hit
+        cacheKey = dedup.cacheKey
+        chunks = loaded.chunks
+      } else {
+        const resolved = await resolveRegularReadTarget(ctx, files, exec, input.filePath)
+        target = resolved.target
+        info = resolved.info
+        const dedup = tryDedup(target, info)
+        if (dedup.hit !== undefined) return dedup.hit
+        cacheKey = dedup.cacheKey
+        chunks = info.size === undefined || info.size >= caps.streamMinSize
+          ? await files.fs.streamText(target, exec.signal)
+          : [await files.fs.readText(target, exec.signal)]
+      }
       const window = await buildWindow(
         chunks,
         { offset: input.offset, limit: input.limit, maxLineLength: caps.maxLineLength, maxBytes: caps.maxBytes },

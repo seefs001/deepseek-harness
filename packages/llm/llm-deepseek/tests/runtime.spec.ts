@@ -263,6 +263,8 @@ describe('DeepSeekAdapter against a mock server', () => {
       stream: true,
     })
     expect(server.headers[0]?.['user-agent']).toBe(userAgent())
+    expect(server.headers[0]).not.toHaveProperty('x-client-platform')
+    expect(server.headers[0]).not.toHaveProperty('x-client-version')
     expect(server.headers[0]).not.toHaveProperty('x-deepseek-harness-user-id')
     expect(server.headers[0]).not.toHaveProperty('x-deepseek-harness-session-id')
     expect(server.headers[0]).not.toHaveProperty('http-referer')

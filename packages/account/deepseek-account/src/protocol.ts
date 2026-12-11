@@ -24,7 +24,7 @@ export class AccountUnauthorizedError extends PlatformAuthError {
  * @returns normalized origin.
  */
 export function platformOrigin(value: string, allowLoopbackHttp: boolean,
-  field: 'platformOrigin'): string {
+  field: 'platformOrigin' | 'harnessOrigin'): string {
   const url = new URL(value)
   const loopback = ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)
   if (url.username || url.password || url.pathname !== '/' || url.search || url.hash
@@ -117,6 +117,42 @@ export function requestAccount(origin: string, path: '/auth-api/v0/users/current
   return platformRequest(`${origin}${path}`, { method: 'GET', headers: accountHeaders(headers, token) }, signal)
 }
 
+/** A Platform answer whose business code its caller interprets. */
+export interface AccountBusinessAnswer {
+  /** `biz_code` of the answer; zero and the endpoint's documented non-zero codes are all outcomes, not failures. */
+  readonly bizCode: number
+  /** `biz_data` of the answer, not yet validated. */
+  readonly bizData: unknown
+}
+
+/**
+ * Ask the Harness API to start a chat-history export for the account.
+ * @param origin - Harness API origin serving the export.
+ * @param token - stored account grant.
+ * @param signal - credential lifetime, caller cancellation, and request timeout.
+ * @param headers - deployment and client identity headers for this origin.
+ * @returns the business code and payload of the answer.
+ */
+export function requestChatHistoryExport(origin: string, token: string,
+  signal: AbortSignal, headers: Record<string, string>): Promise<AccountBusinessAnswer> {
+  return platformAnswer(`${origin}/api/v0/chat_history/export`,
+    { method: 'GET', headers: accountHeaders(headers, token) }, signal, true)
+}
+
+/**
+ * Read the account's latest chat-history export task from the Harness API.
+ * @param origin - Harness API origin serving the export.
+ * @param token - stored account grant.
+ * @param signal - credential lifetime, caller cancellation, and request timeout.
+ * @param headers - deployment and client identity headers for this origin.
+ * @returns the business code and payload of the answer.
+ */
+export function requestChatHistoryDownload(origin: string, token: string,
+  signal: AbortSignal, headers: Record<string, string>): Promise<AccountBusinessAnswer> {
+  return platformAnswer(`${origin}/api/v0/chat_history/download`,
+    { method: 'GET', headers: accountHeaders(headers, token) }, signal, true)
+}
+
 // The grant is provider-owned; deployment requestHeaders cannot override it or the client identity.
 function accountHeaders(headers: Record<string, string>, token: string): Record<string, string> {
   return { ...headers, [ACCOUNT_TOKEN_HEADER]: token }
@@ -144,6 +180,14 @@ function callerCancelled(signal: AbortSignal): boolean {
 }
 
 async function platformRequest(url: string, init: RequestInit, signal: AbortSignal): Promise<unknown> {
+  return (await platformAnswer(url, init, signal, false)).bizData
+}
+
+/**
+ * Read one bounded Platform answer. With `business` unset, a non-zero business code is a protocol failure; with it
+ * set, every business code is returned for the caller to interpret.
+ */
+async function platformAnswer(url: string, init: RequestInit, signal: AbortSignal, business: boolean): Promise<AccountBusinessAnswer> {
   const path = new URL(url).pathname
   let response: Response
   try {
@@ -194,12 +238,13 @@ async function platformRequest(url: string, init: RequestInit, signal: AbortSign
       throw new PlatformAuthError('protocol')
     }
     stage = 'business-code'
-    if (parsed.data.data.biz_code !== 0) {
+    const { biz_code: bizCode, biz_data: bizData } = parsed.data.data
+    if (bizCode !== 0 && !business) {
       // TODO(product-error-ui): Apply product-defined copy and UI behavior for the supplied biz_code values.
       // Business failures use the existing generic failure UI until then; backend messages stay Host-only.
       throw new PlatformAuthError('protocol')
     }
-    return parsed.data.data.biz_data
+    return { bizCode, bizData }
   } catch (error) {
     if (!callerCancelled(signal)) console.error('[deepseek-account] response rejected', {
       path, status: response.status, stage, code: codes?.code, bizCode: codes?.data?.biz_code,

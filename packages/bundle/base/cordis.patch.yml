@@ -111,7 +111,7 @@
     - id: deepseek-account
       name: '@deepseek-ai/dsh-deepseek-account'
       config:
-        desktopPlatform: !!js "ctx.get('profileContext')?.name === 'desktop' && ['darwin', 'win32'].includes(process.platform) ? process.platform : null"
+        desktopPlatform: !!js "ctx.get('profileContext')?.name === 'desktop' && ['darwin', 'win32', 'linux'].includes(process.platform) ? process.platform : null"
 
     # DeepSeek model routes and web providers ask this service for the API key or the account sign-in of each request.
     - id: deepseek-auth
@@ -165,6 +165,10 @@
     # loud without it; web layers reuse this same mount for list rows.
     - id: working-directory
       name: '@deepseek-ai/dsh-working-directory'
+
+    # Required runtime context naming the Session's working directory.
+    - id: working-directory-context
+      name: '@deepseek-ai/dsh-working-directory-context'
 
     - id: session-projection
       name: '@deepseek-ai/dsh-session-projection'
@@ -508,12 +512,10 @@
       config:
         personaPrefix: ''
 
-    # Agents created at startup. The base stays empty; raw overlays may create
-    # agents, while Web creates sessions on client request.
+    # Registers the Agent factory; application plugins and clients create Agents
+    # through ctx.agents.
     - id: agent-loop
       name: '@deepseek-ai/dsh-agent-loop'
-      config:
-        agents: []
 
     # The sandboxed filesystem provider. `cwd` defaults to `process.cwd()`; an
     # overlay can pin another workspace.

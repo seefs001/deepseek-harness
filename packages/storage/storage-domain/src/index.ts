@@ -109,6 +109,7 @@ export class DomainFacility {
    * facility does not tie the domain to any consumer fiber. Domains still
    * open when the facility unmounts are closed by the plugin disposer.
    * @param spec - The domain declaration, typically from `defineDomain`.
+   * @param options - Optional open tuning such as an in-memory record cache cap.
    * @returns the opened domain handle, typed by the spec.
    */
   async open<S extends DomainSpec>(spec: S, options?: OpenDomainOptions): Promise<Domain<S>> {
