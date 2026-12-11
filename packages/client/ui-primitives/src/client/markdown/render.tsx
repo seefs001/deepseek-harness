@@ -235,6 +235,8 @@ export interface MarkdownRenderContext {
   readonly pathImages: MarkdownPathImages | undefined
   /** Raw HTML renders nothing instead of literal text. */
   readonly omitHtml: boolean
+  /** Document typography variant (`'body'` by default; `'compact'` in secondary containers such as reasoning). */
+  readonly variant?: 'body' | 'compact' | undefined
   /** Settled inline entity renderer supplied by the nearest delegate; absent during streaming or when inactive. */
   readonly renderInline?: MarkdownDelegate['renderInline']
   /** Inside an anchor's children: interactive mentions must not nest there. */
@@ -428,7 +430,30 @@ function renderNode(node: Md.RootContent, key: Key, context: MarkdownRenderConte
 
 function renderCode(node: Md.Code, key: Key, context: MarkdownRenderContext): ReactNode {
   const language = node.lang ?? undefined
+  // The replaced pipeline recovered the grammar id from the hast class with
+  // /language-([\w-]+)/, which truncates at the first non-word character.
+  const lang = language === undefined ? undefined : /^[\w-]+/.exec(language)?.[0]
   if (node.value === '') {
+    // Once the opening info-string line has terminated during streaming, route named
+    // fences through MarkdownFenceSeat so fence delegates (such as action-card) can
+    // render immediately without flashing an unstyled empty <pre>; without a delegate,
+    // MarkdownFenceSeat keeps the stock empty <pre> for byte-for-byte fixture parity.
+    const openingClosed = node.position !== undefined && node.position.end.line > node.position.start.line
+    if (context.streaming && openingClosed && lang !== undefined) {
+      return (
+        <MarkdownFenceSeat
+          key={key}
+          lang={lang}
+          rawLang={language}
+          meta={node.meta ?? undefined}
+          code=""
+          empty
+          streaming={context.streaming}
+          labels={context.labels.code}
+          variant={context.variant}
+        />
+      )
+    }
     // Parity: the replaced pipeline kept the stock <pre> for an empty fence.
     return (
       <pre key={key}>
@@ -436,9 +461,6 @@ function renderCode(node: Md.Code, key: Key, context: MarkdownRenderContext): Re
       </pre>
     )
   }
-  // The replaced pipeline recovered the grammar id from the hast class with
-  // /language-([\w-]+)/, which truncates at the first non-word character.
-  const lang = language === undefined ? undefined : /^[\w-]+/.exec(language)?.[0]
   // Streaming keys are source offsets, stable while the fence grows, so the
   // block instance (and its incremental highlight session) survives every
   // chunk. A fence whose info string is still mid-chunk has no content yet and
@@ -448,7 +470,15 @@ function renderCode(node: Md.Code, key: Key, context: MarkdownRenderContext): Re
   }
   return (
     <MarkdownFenceSeat
-      key={key} lang={lang} meta={node.meta ?? undefined} code={node.value} streaming={context.streaming} labels={context.labels.code}
+      key={key}
+      lang={lang}
+      rawLang={language}
+      meta={node.meta ?? undefined}
+      code={node.value}
+      empty={false}
+      streaming={context.streaming}
+      labels={context.labels.code}
+      variant={context.variant}
     />
   )
 }
@@ -459,17 +489,30 @@ function renderCode(node: Md.Code, key: Key, context: MarkdownRenderContext): Re
  * delegate in this Component rather than in the render pass lets cached
  * streaming elements follow a provider change.
  */
-function MarkdownFenceSeat({ lang, meta, code, streaming, labels }: {
+function MarkdownFenceSeat({ lang, rawLang, meta, code, empty, streaming, labels, variant }: {
   readonly lang: string
+  readonly rawLang: string | undefined
   readonly meta: string | undefined
   readonly code: string
+  readonly empty: boolean
   readonly streaming: boolean
   readonly labels: MarkdownCodeLabels
+  readonly variant: 'body' | 'compact' | undefined
 }): ReactNode {
   const { renderCode } = useMarkdownDelegate()
   if (renderCode !== undefined) {
+    const fence = variant === 'compact'
+      ? { lang: lang.toLowerCase(), code, streaming, meta, variant }
+      : { lang: lang.toLowerCase(), code, streaming, meta }
     // The seat box spaces the fence among its siblings, so the delegate's blocks carry no margins of their own.
-    return <div className={css.fenceSeat}>{renderCode({ lang: lang.toLowerCase(), code, streaming, meta })}</div>
+    return <div className={css.fenceSeat}>{renderCode(fence)}</div>
+  }
+  if (empty) {
+    return (
+      <pre>
+        <code className={rawLang === undefined ? undefined : `language-${rawLang}`} />
+      </pre>
+    )
   }
   // ```math fences render as display TeX once settled; while streaming they stay literal.
   if (!streaming && lang === 'math') return <FenceMathBlock code={code} />

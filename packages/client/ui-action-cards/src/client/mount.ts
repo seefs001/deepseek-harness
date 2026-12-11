@@ -8,7 +8,9 @@ import type {} from '@deepseek-ai/dsh-client-ui-renderer/client'
 import type {} from '@deepseek-ai/dsh-client-ui-chat/client'
 import type {} from '@deepseek-ai/dsh-client-ui-settings/client'
 import type {} from '@deepseek-ai/dsh-action-cards/remote'
-import { ACTION_CARD_FENCE, ActionCardTail, HiddenCardBlock, type TailInjected } from './Card.tsx'
+import {
+  ACTION_CARD_FENCE, ActionCardHandoffStore, ActionCardTail, HiddenCardBlock, type FenceInjected, type TailInjected,
+} from './Card.tsx'
 import { SettingsRow, type CardSettings, type SettingsRowInjected } from './SettingsRow.tsx'
 import { ActionCardRegistry } from './registry.ts'
 import { de, en, es, fr, ja, pt, ru, zh, type ActionCardKey } from './locales.ts'
@@ -37,6 +39,7 @@ export const inject = ['slots', 'locale', 'remote', 'remote.actionCards', 'confi
 export function apply(ctx: Context): void {
   // Built at the plugin's top level: kinds register into it from their own apply.
   const registry = new ActionCardRegistry(ctx)
+  const handoffStore = new ActionCardHandoffStore()
   ctx.reflect.provide('actionCards', registry)
   ctx.effect(() => ctx.locale.register('actionCards', { en, zh, ja, es, fr, de, ru, pt }), 'action-cards: locale')
   ctx.slots.inject('conversation.chat.turnTail', () => ctx.slots.register({
@@ -45,15 +48,25 @@ export function apply(ctx: Context): void {
       sessionId,
       hooks: { bodies: registry.source },
       bind: locale => ctx.locale.bind(locale),
+      notifyTailMounted: () => { handoffStore.markHandedOff(sessionId) },
       act: async (cardId, verb, payload) => {
         const result = await ctx.remote.actionCards.act(sessionId, cardId, verb, payload)
         return result.ok ? result.value : undefined
       },
     }),
   }, ActionCardTail))
-  ctx.slots.inject('conversation.chat.markdown.fence', () => ctx.slots.register(
-    { name: 'conversation.chat.markdown.fence', key: ACTION_CARD_FENCE, id: '@deepseek-ai/dsh-client-ui-action-cards/block' }, HiddenCardBlock,
-  ))
+  ctx.slots.inject('conversation.chat.markdown.fence', () => ctx.slots.register({
+    name: 'conversation.chat.markdown.fence',
+    key: ACTION_CARD_FENCE,
+    id: '@deepseek-ai/dsh-client-ui-action-cards/block',
+    locale: 'actionCards',
+    inject: (sessionId: SessionId): FenceInjected => ({
+      sessionId,
+      handoff: handoffStore,
+      hooks: { bodies: registry.source, handoff: handoffStore.source },
+      bind: locale => ctx.locale.bind(locale),
+    }),
+  }, HiddenCardBlock))
   const form = ctx.configForms.get<CardSettings>(SETTINGS_NAMESPACE)
   ctx.effect(() => ctx.configForms.whileServed([SETTINGS_NAMESPACE], () => ctx.slots.inject('settings.general.group.display.item', () =>
     ctx.slots.register({

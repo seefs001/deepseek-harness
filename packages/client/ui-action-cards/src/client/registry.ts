@@ -6,6 +6,7 @@ import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type {
   ActionCardDecision, ActionCardFields, ActionCardProposal, ActionCardResult,
 } from '@deepseek-ai/dsh-action-cards/types'
+import type { ActionCardDraft } from './streaming-preview.ts'
 
 /** Props of the frame's folded text, which bodies reuse for their own long fields. */
 export interface FoldedTextProps {
@@ -38,6 +39,18 @@ export interface ActionCardBodyProps<N extends Extract<keyof LocaleNamespaceMap,
   readonly t: TranslateNS<N>
 }
 
+/** Everything a kind's streaming preview body receives while its `action-card` fence is still generating. */
+export interface ActionCardStreamingProps<N extends Extract<keyof LocaleNamespaceMap, string>> {
+  /** Raw fence text accumulated so far. */
+  readonly code: string
+  /** Incrementally extracted top-level fields (`action`, `title`, `brief`, `jsonValid`). */
+  readonly draft: ActionCardDraft
+  /** Progressive title and brief (or skeleton placeholders) rendered by the shared frame. */
+  readonly summary: ReactNode
+  /** Translate the body's own locale namespace. */
+  readonly t: TranslateNS<N>
+}
+
 /** Browser half of one action kind. */
 export interface ActionCardDescriptor<N extends Extract<keyof LocaleNamespaceMap, string>> {
   /** Value of the card's `action`. */
@@ -46,10 +59,15 @@ export interface ActionCardDescriptor<N extends Extract<keyof LocaleNamespaceMap
   readonly locale: N
   /** Kind-owned header, controls, status and footer. */
   readonly Body: ComponentType<ActionCardBodyProps<N>>
+  /** Optional kind-owned preview rendered while the `action-card` fence streams; omitted uses the host draft view. */
+  readonly StreamingBody?: ComponentType<ActionCardStreamingProps<N>> | undefined
 }
 
 /** Frame-supplied body props before the kind's translator is bound. */
 export type ActionCardFrameProps = Omit<ActionCardBodyProps<never>, 't'>
+
+/** Frame-supplied streaming preview props before the kind's translator is bound. */
+export type ActionCardStreamingFrameProps = Omit<ActionCardStreamingProps<never>, 't'>
 
 /** A registered body with its namespace type erased. */
 export interface RegisteredBody {
@@ -61,6 +79,13 @@ export interface RegisteredBody {
    * @returns the body element.
    */
   readonly render: (props: ActionCardFrameProps, t: Translate) => ReactNode
+  /**
+   * Render the optional streaming preview body while the fence is still arriving.
+   * @param props - frame-supplied streaming props.
+   * @param t - translator bound to {@link locale}.
+   * @returns the streaming preview element.
+   */
+  readonly renderStreaming?: ((props: ActionCardStreamingFrameProps, t: Translate) => ReactNode) | undefined
 }
 
 /** Card bodies by action; the frame renders a dismiss-only fallback for an action without one. */
@@ -87,8 +112,14 @@ export class ActionCardRegistry {
    * @throws when another body already serves the action.
    */
   register<N extends Extract<keyof LocaleNamespaceMap, string>>(descriptor: ActionCardDescriptor<N>): () => void {
-    const { action, locale, Body } = descriptor
-    const body: RegisteredBody = { locale, render: (props, t) => createElement(Body, { ...props, t }) }
+    const { action, locale, Body, StreamingBody } = descriptor
+    const body: RegisteredBody = StreamingBody === undefined
+      ? { locale, render: (props, t) => createElement(Body, { ...props, t }) }
+      : {
+        locale,
+        render: (props, t) => createElement(Body, { ...props, t }),
+        renderStreaming: (props, t) => createElement(StreamingBody, { ...props, t }),
+      }
     const dispose = this.ctx.effect(() => {
       if (this.bodies.has(action)) throw new Error(`action-cards: a body for "${action}" is already registered`)
       this.publish(new Map([...this.bodies, [action, body]]))

@@ -1,6 +1,6 @@
-/** The card frame below a completed answer (title, folded brief, the kind's body or a dismiss-only fallback) and the hidden card block. */
-import { useCallback, useId, useMemo, useState, type ReactNode } from 'react'
-import { Button } from '@deepseek-ai/dsh-client-ui-primitives/client'
+/** The card frame below a completed answer, the streaming fence draft preview, and the dismiss-only fallback. */
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactElement, type ReactNode } from 'react'
+import { Button, StateDot, TextShimmer } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { HostObservable, InjectFace, PropsLocale, PropsRuntime, Translate } from '@deepseek-ai/dsh-client-ui-slots/client'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type {
@@ -9,7 +9,97 @@ import type {
 import type {} from '@deepseek-ai/dsh-client-ui-chat/client'
 import type { ActionCardKey } from './locales.ts'
 import type { FoldedTextProps, RegisteredBody } from './registry.ts'
+import { foldTextPreview, parseActionCardDraft } from './streaming-preview.ts'
 import css from './Card.module.css'
+
+/** Per-session coordination state between a streaming `action-card` fence and its settled turn-tail card. */
+export interface SessionHandoffState {
+  /** Render id of the first streaming fence currently holding the session's preview slot. */
+  readonly activeFenceId: string | undefined
+  /** Monotonic counter incremented each time a settled turn-tail card mounts for the session. */
+  readonly handoffEpoch: number
+}
+
+/**
+ * Session-scoped store coordinating single-card streaming ownership and seamless handoff from
+ * `ActionCardFenceBlock` to `ActionCardTail` across the `assistant/message` to `turn/end` window.
+ */
+export class ActionCardHandoffStore {
+  private states: ReadonlyMap<SessionId, SessionHandoffState> = new Map()
+  private readonly listeners = new Set<() => void>()
+
+  /** Observable snapshot read by `conversation.chat.markdown.fence` components. */
+  readonly source: HostObservable<ReadonlyMap<SessionId, SessionHandoffState>> = {
+    getSnapshot: () => this.states,
+    subscribe: (listener) => {
+      this.listeners.add(listener)
+      return () => { this.listeners.delete(listener) }
+    },
+  }
+
+  /**
+   * Check whether a streaming fence currently holds the preview slot for a Session.
+   * @param sessionId - Session to inspect.
+   * @returns true when an active streaming fence is registered for `sessionId`.
+   */
+  isActive(sessionId: SessionId): boolean {
+    return this.states.get(sessionId)?.activeFenceId !== undefined
+  }
+
+  /**
+   * Read the current handoff epoch for a Session.
+   * @param sessionId - Session to inspect.
+   * @returns monotonic handoff count (0 before any turn-tail card mounts).
+   */
+  epochOf(sessionId: SessionId): number {
+    return this.states.get(sessionId)?.handoffEpoch ?? 0
+  }
+
+  /**
+   * Claim the Session's single streaming preview slot for one fence instance.
+   * @param sessionId - Session owning the fence.
+   * @param fenceId - unique React id of the fence instance.
+   * @returns true when `fenceId` owns the slot, false when another fence already holds it.
+   */
+  claim(sessionId: SessionId, fenceId: string): boolean {
+    const current = this.states.get(sessionId)
+    if (current?.activeFenceId !== undefined && current.activeFenceId !== fenceId) return false
+    if (current?.activeFenceId === fenceId) return true
+    const next = new Map(this.states)
+    next.set(sessionId, { activeFenceId: fenceId, handoffEpoch: current?.handoffEpoch ?? 0 })
+    this.publish(next)
+    return true
+  }
+
+  /**
+   * Release the Session's streaming preview slot when `fenceId` still holds it.
+   * @param sessionId - Session owning the fence.
+   * @param fenceId - unique React id of the fence instance releasing ownership.
+   */
+  release(sessionId: SessionId, fenceId: string): void {
+    const current = this.states.get(sessionId)
+    if (current === undefined || current.activeFenceId !== fenceId) return
+    const next = new Map(this.states)
+    next.set(sessionId, { activeFenceId: undefined, handoffEpoch: current.handoffEpoch })
+    this.publish(next)
+  }
+
+  /**
+   * Mark that a settled turn-tail card mounted for a Session, immediately retiring any held draft card.
+   * @param sessionId - Session whose turn-tail card just mounted.
+   */
+  markHandedOff(sessionId: SessionId): void {
+    const current = this.states.get(sessionId)
+    const next = new Map(this.states)
+    next.set(sessionId, { activeFenceId: undefined, handoffEpoch: (current?.handoffEpoch ?? 0) + 1 })
+    this.publish(next)
+  }
+
+  private publish(states: ReadonlyMap<SessionId, SessionHandoffState>): void {
+    this.states = states
+    for (const listener of [...this.listeners]) listener()
+  }
+}
 
 /** Session-bound actions and registered bodies, without a service in the component. */
 export interface TailInjected {
@@ -29,15 +119,35 @@ export interface TailInjected {
   bind: (locale: string) => Translate
   hooks: { bodies: HostObservable<ReadonlyMap<string, RegisteredBody>> }
   sessionId: SessionId
+  /** Optional handoff hook notified when a settled turn-tail card mounts for this Session. */
+  notifyTailMounted?: (() => void) | undefined
+}
+
+/** Session-bound dependencies injected into the `action-card` markdown fence layer. */
+export interface FenceInjected {
+  /**
+   * Bind a registered streaming body's own locale namespace.
+   * @param locale - namespace the body declared.
+   * @returns its translator.
+   */
+  bind: (locale: string) => Translate
+  handoff: ActionCardHandoffStore
+  hooks: {
+    bodies: HostObservable<ReadonlyMap<string, RegisteredBody>>
+    handoff: HostObservable<ReadonlyMap<SessionId, SessionHandoffState>>
+  }
+  sessionId: SessionId
 }
 
 type TailProps = Pick<PropsRuntime<'conversation.chat.turnTail'>, 'turn' | 'useProjection'>
   & PropsLocale<'actionCards'> & InjectFace<TailInjected>
 
-/** Graphemes drawn about twice as wide as a Latin letter: CJK scripts, CJK punctuation and fullwidth forms. */
-const WIDE_GRAPHEME = /^[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}　-〿＀-｠￠-￦]/u
-/** Preview budget in Latin-letter widths, about two card lines at desktop width. */
-const FOLD_WIDTH = 260
+/** Props passed to {@link ActionCardFenceBlock} when mounted in `conversation.chat.markdown.fence`. */
+export type ActionCardFenceBlockProps = PropsRuntime<'conversation.chat.markdown.fence'>
+  & PropsLocale<'actionCards'> & InjectFace<FenceInjected>
+
+/** Maximum hold window between `assistant/message` settlement and `turn/end` card handoff. */
+const HANDOFF_TIMEOUT_MS = 800
 
 /**
  * Fold omitted text without measuring layout; a wide grapheme counts twice so Chinese and English fold near the
@@ -48,16 +158,7 @@ const FOLD_WIDTH = 260
 export function FoldedText({ text, expandLabel, collapseLabel }: FoldedTextProps) {
   const id = useId()
   const [expanded, setExpanded] = useState(false)
-  const preview = useMemo(() => {
-    const compact = text.replace(/\s+/g, ' ').trim()
-    const characters = Array.from(new Intl.Segmenter(undefined, { granularity: 'grapheme' }).segment(compact), part => part.segment)
-    let width = 0
-    for (const [index, character] of characters.entries()) {
-      width += WIDE_GRAPHEME.test(character) ? 2 : 1
-      if (width > FOLD_WIDTH) return characters.slice(0, index).join('').trimEnd() + '…'
-    }
-    return undefined
-  }, [text])
+  const preview = useMemo(() => foldTextPreview(text), [text])
   const toggle = useCallback((): void => { setExpanded(value => !value) }, [])
   return <>
     <p id={id} className={css.text}>{expanded || preview === undefined ? text : preview}</p>
@@ -82,13 +183,147 @@ function decisionOf(view: ActionCardView | undefined, cardId: string): ActionCar
 /** Language of the answer blocks that offer cards; the Host reads each card from its block. */
 export const ACTION_CARD_FENCE: ActionCardFence = 'action-card'
 
-/**
- * Hide an `action-card` block wherever the Chat flow renders Markdown: its card appears below the turn's final answer.
- * @returns nothing, so the block's JSON is never shown.
- */
-export function HiddenCardBlock(): null {
-  return null
+function renderDraftSummary(title: string | undefined, brief: string | undefined): ReactNode {
+  const titleNode = title === undefined
+    ? <span className={css.skeletonTitle} aria-hidden="true" />
+    : <strong className={css.title}>{title}</strong>
+  const briefNode = brief === undefined
+    ? (
+      <div className={css.skeletonBrief} aria-hidden="true">
+        <span className={css.skeletonLine} />
+        <span className={css.skeletonLineShort} />
+      </div>
+    )
+    : <p className={css.text}>{brief}</p>
+  return <>{titleNode}{briefNode}</>
 }
+
+function StreamingActionCardFence({
+  code, streaming, sessionId, useBodies, useHandoff, handoff, bind, t,
+}: {
+  readonly code: string
+  readonly streaming: boolean
+  readonly sessionId: SessionId
+  readonly useBodies: InjectFace<FenceInjected>['useBodies']
+  readonly useHandoff: InjectFace<FenceInjected>['useHandoff']
+  readonly handoff: ActionCardHandoffStore
+  readonly bind: FenceInjected['bind']
+  readonly t: PropsLocale<'actionCards'>['t']
+}): ReactElement | null {
+  const fenceId = useId()
+  const everStreamedRef = useRef(streaming)
+  if (streaming) everStreamedRef.current = true
+  const startEpochRef = useRef<number | undefined>(undefined)
+  const draft = useMemo(() => parseActionCardDraft(code), [code])
+  const sessionState = useHandoff(states => states.get(sessionId))
+  const body = useBodies(bodies => (draft.action === undefined ? undefined : bodies.get(draft.action)))
+
+  useLayoutEffect(() => {
+    if (!streaming) {
+      if (!draft.jsonValid) handoff.release(sessionId, fenceId)
+      return
+    }
+    const claimed = handoff.claim(sessionId, fenceId)
+    if (claimed && startEpochRef.current === undefined) {
+      startEpochRef.current = handoff.epochOf(sessionId)
+    }
+  }, [handoff, sessionId, fenceId, streaming, draft.jsonValid])
+
+  useLayoutEffect(() => () => {
+    handoff.release(sessionId, fenceId)
+  }, [handoff, sessionId, fenceId])
+
+  const isOwner = sessionState?.activeFenceId === fenceId
+  const handedOff = startEpochRef.current !== undefined
+    && (sessionState?.handoffEpoch ?? 0) > startEpochRef.current
+  const canShow = everStreamedRef.current && isOwner && !handedOff && (streaming || draft.jsonValid)
+
+  useEffect(() => {
+    if (streaming || !canShow) return
+    const timer = setTimeout(() => {
+      handoff.release(sessionId, fenceId)
+    }, HANDOFF_TIMEOUT_MS)
+    return () => { clearTimeout(timer) }
+  }, [streaming, canShow, handoff, sessionId, fenceId])
+
+  if (!canShow) return null
+
+  const summary = renderDraftSummary(draft.title, draft.brief)
+  let content: ReactNode
+  if (body?.renderStreaming !== undefined) {
+    content = body.renderStreaming({ code, draft, summary }, bind(body.locale))
+  } else {
+    content = (
+      <>
+        <header className={css.streamingHeader} role="status">
+          <StateDot state="ongoing" size={13} />
+          <TextShimmer active>{t('preparing')}</TextShimmer>
+        </header>
+        <div className={css.body}>
+          {summary}
+          <footer className={css.streamingFooter}>{t('preparingHint')}</footer>
+        </div>
+      </>
+    )
+  }
+
+  return (
+    <section
+      className={css.card}
+      aria-label={t('preparing')}
+      aria-busy="true"
+      data-action-card-streaming=""
+      data-action={draft.action}
+    >
+      {content}
+    </section>
+  )
+}
+
+/**
+ * Render a progressive native draft card while a body-variant `action-card` block streams, then hand off
+ * seamlessly to {@link ActionCardTail}. Compact/reasoning blocks, settled historical blocks, and direct
+ * non-streaming calls return `null` so raw card JSON is never exposed.
+ * @param props - optional fence slot props; omitted or non-streaming calls outside an active handoff return `null`.
+ * @returns the streaming draft card, or `null` when hidden.
+ */
+export function ActionCardFenceBlock(props?: Partial<ActionCardFenceBlockProps>): ReactElement | null {
+  if (
+    props === undefined
+    || props.variant === 'compact'
+    || props.code === undefined
+    || props.streaming === undefined
+    || props.sessionId === undefined
+    || props.useBodies === undefined
+    || props.useHandoff === undefined
+    || props.handoff === undefined
+    || props.bind === undefined
+    || props.t === undefined
+  ) {
+    return null
+  }
+  if (!props.streaming && !props.handoff.isActive(props.sessionId)) {
+    return null
+  }
+  return (
+    <StreamingActionCardFence
+      code={props.code}
+      streaming={props.streaming}
+      sessionId={props.sessionId}
+      useBodies={props.useBodies}
+      useHandoff={props.useHandoff}
+      handoff={props.handoff}
+      bind={props.bind}
+      t={props.t}
+    />
+  )
+}
+
+/**
+ * Backwards-compatible alias of {@link ActionCardFenceBlock} registered on `conversation.chat.markdown.fence`.
+ * Returns `null` when invoked without arguments or for settled/compact blocks.
+ */
+export const HiddenCardBlock = ActionCardFenceBlock
 
 /**
  * Place the card admitted in a turn after that turn's final answer, once the turn has ended with one.
@@ -107,10 +342,15 @@ export function ActionCardTail({ turn, useProjection, ...props }: TailProps) {
  * @param props - the card, its state, registered bodies and actions.
  * @returns the card section.
  */
-export function ActionCard({ proposal, decision, sessionId, act, bind, useBodies, t }: {
+export function ActionCard({ proposal, decision, sessionId, act, bind, useBodies, notifyTailMounted, t }: {
   proposal: ActionCardProposal
   decision: ActionCardDecision | undefined
 } & InjectFace<TailInjected> & PropsLocale<'actionCards'>) {
+  const notifyTailMountedRef = useRef(notifyTailMounted)
+  notifyTailMountedRef.current = notifyTailMounted
+  useLayoutEffect(() => {
+    notifyTailMountedRef.current?.()
+  }, [proposal.cardId, sessionId])
   const body = useBodies(bodies => bodies.get(proposal.action))
   const send = useCallback((verb: string, payload?: ActionCardFields) => act(proposal.cardId, verb, payload), [act, proposal.cardId])
   const summary = <>
@@ -153,7 +393,10 @@ function FallbackBody({ summary, decision, act, t }: {
     {decision?.phase === 'dismissed' && <p role="status" className={css.status}>{t('dismissed')}</p>}
     {error !== undefined && <p role="alert" className={css.status}>{t(error)}</p>}
     {decision === undefined && <footer className={css.footer}>
-      <Button variant="ghost" size="sm" disabled={pending} onClick={dismissCard}>{t('dismiss')}</Button>
+      <Button variant="ghost" size="sm" disabled={pending} onClick={dismissCard}>
+        {pending && <StateDot state="ongoing" size={12} />}
+        {t('dismiss')}
+      </Button>
     </footer>}
   </div>
 }

@@ -162,6 +162,12 @@ export function textFace(
         }
         reads.version = result.value.version
         actions.page(tabId, result.value)
+      }, (error: unknown) => {
+        if (signal.aborted || reads.generation !== generation) return
+        actions.failed(tabId, Object.assign(
+          new Error(error instanceof Error ? error.message : String(error), { cause: error }),
+          { name: 'RemoteError', isDSHRemoteError: true as const, code: 'gateway/internal' as const, details: {} },
+        ))
       })
     }
     const loadAll = (

@@ -36,6 +36,7 @@ function renderSettled(
   pathImages: MarkdownPathImages | undefined,
   omitHtml: boolean,
   renderInline: MarkdownDelegate['renderInline'],
+  variant: 'body' | 'compact',
 ): ReactNode[] {
   const root = parseGfmWithMath(text)
   const targets = createReferenceTargets()
@@ -46,6 +47,7 @@ function renderSettled(
     fileMentions,
     pathImages,
     omitHtml,
+    variant,
     renderInline,
     targets,
     footnoteOrder: [],
@@ -83,8 +85,13 @@ class StreamingRenderer {
   /**
    * @param labels - Localized Markdown chrome baked into cached elements; the owner replaces the renderer when it changes.
    * @param omitHtml - Whether raw HTML renders nothing; the owner replaces the renderer when it changes.
+   * @param variant - Typography variant forwarded to fence delegates; the owner replaces the renderer when it changes.
    */
-  constructor(private readonly labels: MarkdownLabels, readonly omitHtml: boolean) {}
+  constructor(
+    private readonly labels: MarkdownLabels,
+    readonly omitHtml: boolean,
+    readonly variant: 'body' | 'compact' = 'body',
+  ) {}
 
   /**
    * Render the current accumulated text. Idempotent per text value, so React
@@ -120,6 +127,7 @@ class StreamingRenderer {
         fileMentions: undefined,
         pathImages: undefined,
         omitHtml: this.omitHtml,
+        variant: this.variant,
         renderInline: undefined,
         targets: frameTargets,
         footnoteOrder: this.frozenFootnoteOrder,
@@ -141,6 +149,7 @@ class StreamingRenderer {
       fileMentions: undefined,
       pathImages: undefined,
       omitHtml: this.omitHtml,
+      variant: this.variant,
       renderInline: undefined,
       targets: frameTargets,
       footnoteOrder: [...this.frozenFootnoteOrder],
@@ -209,14 +218,19 @@ export const MarkdownText = memo(function MarkdownText({
   const children = useMemo(() => {
     if (!streaming) {
       streamRef.current = null
-      return renderSettled(text, labels, fileMentions, pathImages, omitHtml, renderInline)
+      return renderSettled(text, labels, fileMentions, pathImages, omitHtml, renderInline, variant)
     }
-    if (streamRef.current === null || streamLabelsRef.current !== labels || streamRef.current.omitHtml !== omitHtml) {
-      streamRef.current = new StreamingRenderer(labels, omitHtml)
+    if (
+      streamRef.current === null
+      || streamLabelsRef.current !== labels
+      || streamRef.current.omitHtml !== omitHtml
+      || streamRef.current.variant !== variant
+    ) {
+      streamRef.current = new StreamingRenderer(labels, omitHtml, variant)
       streamLabelsRef.current = labels
     }
     return streamRef.current.render(text)
-  }, [text, streaming, labels, fileMentions, pathImages, omitHtml, renderInline])
+  }, [text, streaming, labels, fileMentions, pathImages, omitHtml, renderInline, variant])
   return <div className={clsx(css.markdown, variant === 'compact' && css.compact)}
     data-text-interaction-source={textInteractionSource ? '' : undefined}
     data-markdown-variant={variant === 'compact' ? variant : undefined}

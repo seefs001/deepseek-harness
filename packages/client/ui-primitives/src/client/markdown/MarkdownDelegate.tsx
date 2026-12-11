@@ -29,6 +29,11 @@ export interface MarkdownDelegateFenceInfo {
   readonly streaming: boolean
   /** The info string after the language word, as the author wrote it; absent when the fence names only a language. */
   readonly meta?: string | undefined
+  /**
+   * Document typography variant when non-default (`'compact'` in secondary containers such as reasoning blocks);
+   * omitted for the default `'body'` variant.
+   */
+  readonly variant?: 'body' | 'compact' | undefined
 }
 
 /** Markdown inline node origin passed to {@link MarkdownDelegate.renderInline}. */

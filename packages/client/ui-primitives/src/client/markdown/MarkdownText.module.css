@@ -604,6 +604,10 @@
   margin: 16px 0;
 }
 
+.fenceSeat:empty {
+  display: none;
+}
+
 .fenceSeat:not(:last-child) {
   margin-bottom: 11px;
 }
