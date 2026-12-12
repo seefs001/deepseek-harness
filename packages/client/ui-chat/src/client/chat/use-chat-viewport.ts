@@ -58,12 +58,50 @@ interface ShrinkAnchor {
   readonly fromEnd: number
 }
 
+/** One element closing via `hideNow` during this commit, with its pre-hide layout height. */
+interface ClosedRow {
+  readonly element: HTMLElement
+  /** Box height plus vertical margins measured right before the element hides. */
+  readonly height: number
+}
+
 /** Layout measured at the first instant hide of a commit; only the size observation of that frame uses it. */
 interface ClosingLayout {
   /** The first visible row, then the rows above it within one scrollport. */
   readonly rows: readonly ShrinkAnchor[]
   /** Content height without fold room when the rows were measured. */
   readonly content: number
+  /** Fold room already installed before this commit hid rows. */
+  readonly spacer: number
+  /** Elements hidden via `hideNow` in this commit, bounding what shrink may become bottom room. */
+  readonly closed: ClosedRow[]
+}
+
+function closedElementHeight(element: HTMLElement): number {
+  const height = element.getBoundingClientRect().height
+  if (typeof getComputedStyle !== 'function') return height
+  const style = getComputedStyle(element)
+  const marginTop = Number.parseFloat(style.marginTop) || 0
+  const marginBottom = Number.parseFloat(style.marginBottom) || 0
+  return height + marginTop + marginBottom
+}
+
+function isAtOrAfterAnchor(anchor: HTMLElement, target: HTMLElement): boolean {
+  if (anchor === target || anchor.contains(target)) return true
+  if (!target.isConnected) return false
+  const position = anchor.compareDocumentPosition(target)
+  return (position & Node.DOCUMENT_POSITION_DISCONNECTED) === 0
+    && (position & Node.DOCUMENT_POSITION_FOLLOWING) !== 0
+}
+
+function closedHeightAtOrAfter(closed: readonly ClosedRow[], anchor: HTMLElement | null): number {
+  let total = 0
+  for (const entry of closed) {
+    if (anchor !== null && !isAtOrAfterAnchor(anchor, entry.element)) continue
+    const nested = closed.some(other => other !== entry && other.element.contains(entry.element))
+    if (!nested) total += entry.height
+  }
+  return total
 }
 
 interface PagingPosition {
@@ -507,7 +545,13 @@ export class ChatViewport {
   private measureClosing(element: HTMLElement): void {
     const elements = this.elements
     const reader = this.reader
-    if (elements === null || reader === null || this.closing !== null || !element.isConnected) return
+    if (elements === null || reader === null || !element.isConnected) return
+    if (this.closing !== null) {
+      if (!this.closing.closed.some(entry => entry.element === element)) {
+        this.closing.closed.push({ element, height: closedElementHeight(element) })
+      }
+      return
+    }
     if (!reader.follow.active || reader.follow.animating || reader.pending()) return
     if (this.paging !== null || this.motion.foldActive() || this.motion.inputActive()) return
     const scroller = elements.scroller
@@ -555,7 +599,13 @@ export class ChatViewport {
       if (screen(row, rect.bottom) <= -height) break
       add(row, rect)
     }
-    this.closing = { rows: anchors, content: scrollHeight - this.spacerHeight() }
+    const spacer = this.spacerHeight()
+    this.closing = {
+      rows: anchors,
+      content: scrollHeight - spacer,
+      spacer,
+      closed: [{ element, height: closedElementHeight(element) }],
+    }
     if (typeof requestAnimationFrame === 'function') {
       // This frame's size observation runs before the second callback; nothing later may use the measurement.
       this.closingFrame = requestAnimationFrame(() => {
@@ -597,15 +647,20 @@ export class ChatViewport {
     const height = scroller.clientHeight
     const origin = scroller.getBoundingClientRect().top - scroller.scrollTop
     const cap = height / 2
+    let anchor: HTMLElement | null = null
     let top = content + cap - height
     for (const row of closing.rows) {
       if (!row.element.isConnected || row.element.closest('[hidden]') !== null) continue
       const rect = row.element.getBoundingClientRect()
       if (rect.height === 0) continue
+      anchor = row.element
       top = rect.top - origin - (height - row.fromEnd)
       break
     }
-    if (top + height - content > cap) top = content + cap - height
+    // Only elements closed via `hideNow` at or below the surviving anchor may become bottom room;
+    // unrelated sibling shrinks after measurement must not be converted into a persistent spacer.
+    const maxSpacer = Math.min(cap, closing.spacer + closedHeightAtOrAfter(closing.closed, anchor))
+    if (top + height - content > maxSpacer) top = content + maxSpacer - height
     top = Math.max(0, top)
     this.setSpacer(top === 0 ? 0 : Math.max(0, top + height - content))
     if (scroller.scrollTop !== top) scroller.scrollTop = top

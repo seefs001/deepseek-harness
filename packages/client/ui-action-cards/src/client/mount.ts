@@ -48,7 +48,7 @@ export function apply(ctx: Context): void {
       sessionId,
       hooks: { bodies: registry.source },
       bind: locale => ctx.locale.bind(locale),
-      notifyTailMounted: () => { handoffStore.markHandedOff(sessionId) },
+      notifyTailMounted: (turn) => { handoffStore.markHandedOff(sessionId, turn) },
       act: async (cardId, verb, payload) => {
         const result = await ctx.remote.actionCards.act(sessionId, cardId, verb, payload)
         return result.ok ? result.value : undefined

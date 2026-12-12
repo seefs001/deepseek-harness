@@ -3,6 +3,7 @@ import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useSta
 import { Button, StateDot, TextShimmer } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { HostObservable, InjectFace, PropsLocale, PropsRuntime, Translate } from '@deepseek-ai/dsh-client-ui-slots/client'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
+import type { ConversationTimelineSnapshot, TurnLocation } from '@deepseek-ai/dsh-client-ui-conversation/client'
 import type {
   ActionCardDecision, ActionCardFence, ActionCardFields, ActionCardId, ActionCardProposal, ActionCardResult, ActionCardView,
 } from '@deepseek-ai/dsh-action-cards/types'
@@ -16,6 +17,8 @@ import css from './Card.module.css'
 export interface SessionHandoffState {
   /** Render id of the first streaming fence currently holding the session's preview slot. */
   readonly activeFenceId: string | undefined
+  /** Owning turn number of the active streaming fence when known from the Chat timeline. */
+  readonly activeTurn?: number | undefined
   /** Monotonic counter incremented each time a settled turn-tail card mounts for the session. */
   readonly handoffEpoch: number
 }
@@ -59,14 +62,16 @@ export class ActionCardHandoffStore {
    * Claim the Session's single streaming preview slot for one fence instance.
    * @param sessionId - Session owning the fence.
    * @param fenceId - unique React id of the fence instance.
+   * @param turn - owning turn number when known; a strictly newer turn supersedes a stale slot.
    * @returns true when `fenceId` owns the slot, false when another fence already holds it.
    */
-  claim(sessionId: SessionId, fenceId: string): boolean {
+  claim(sessionId: SessionId, fenceId: string, turn?: number): boolean {
     const current = this.states.get(sessionId)
-    if (current?.activeFenceId !== undefined && current.activeFenceId !== fenceId) return false
-    if (current?.activeFenceId === fenceId) return true
+    const newerTurn = turn !== undefined && current?.activeTurn !== undefined && turn > current.activeTurn
+    if (current?.activeFenceId !== undefined && current.activeFenceId !== fenceId && !newerTurn) return false
+    if (current?.activeFenceId === fenceId && current.activeTurn === turn) return true
     const next = new Map(this.states)
-    next.set(sessionId, { activeFenceId: fenceId, handoffEpoch: current?.handoffEpoch ?? 0 })
+    next.set(sessionId, { activeFenceId: fenceId, activeTurn: turn, handoffEpoch: current?.handoffEpoch ?? 0 })
     this.publish(next)
     return true
   }
@@ -80,18 +85,21 @@ export class ActionCardHandoffStore {
     const current = this.states.get(sessionId)
     if (current === undefined || current.activeFenceId !== fenceId) return
     const next = new Map(this.states)
-    next.set(sessionId, { activeFenceId: undefined, handoffEpoch: current.handoffEpoch })
+    next.set(sessionId, { activeFenceId: undefined, activeTurn: undefined, handoffEpoch: current.handoffEpoch })
     this.publish(next)
   }
 
   /**
-   * Mark that a settled turn-tail card mounted for a Session, immediately retiring any held draft card.
+   * Mark that a settled turn-tail card mounted for a Session, retiring any matching held draft card.
    * @param sessionId - Session whose turn-tail card just mounted.
+   * @param turn - turn number of the mounted card; mismatches against a newer live turn are ignored.
    */
-  markHandedOff(sessionId: SessionId): void {
+  markHandedOff(sessionId: SessionId, turn?: number): void {
     const current = this.states.get(sessionId)
+    if (current?.activeFenceId === undefined) return
+    if (turn !== undefined && current.activeTurn !== undefined && current.activeTurn !== turn) return
     const next = new Map(this.states)
-    next.set(sessionId, { activeFenceId: undefined, handoffEpoch: (current?.handoffEpoch ?? 0) + 1 })
+    next.set(sessionId, { activeFenceId: undefined, activeTurn: undefined, handoffEpoch: current.handoffEpoch + 1 })
     this.publish(next)
   }
 
@@ -120,7 +128,7 @@ export interface TailInjected {
   hooks: { bodies: HostObservable<ReadonlyMap<string, RegisteredBody>> }
   sessionId: SessionId
   /** Optional handoff hook notified when a settled turn-tail card mounts for this Session. */
-  notifyTailMounted?: (() => void) | undefined
+  notifyTailMounted?: ((turn?: number) => void) | undefined
 }
 
 /** Session-bound dependencies injected into the `action-card` markdown fence layer. */
@@ -176,6 +184,30 @@ function proposalOf(view: ActionCardView | undefined, turn: number): ActionCardP
   return found
 }
 
+/** Find the latest open turn in the Chat timeline while a fence streams. */
+function openTurnNumber(timeline: ConversationTimelineSnapshot): number | undefined {
+  for (let index = timeline.turnOrder.length - 1; index >= 0; index--) {
+    const turnNumber = timeline.turnOrder[index]
+    if (turnNumber === undefined) continue
+    const turn = timeline.turns.get(turnNumber)
+    if (turn !== undefined && turn.end === undefined) return turnNumber
+  }
+  return undefined
+}
+
+/** Whether a turn has ended with a closing assistant answer that hosts its turn-tail card. */
+function hasClosingTail(turn: TurnLocation | undefined): boolean {
+  return turn !== undefined && turn.end !== undefined && turn.data.get('turn-tail')?.closing != null
+}
+
+/** Single source of truth for whether {@link ActionCardTail} renders a card for `turn`. */
+function tailProposalOf(view: ActionCardView | undefined, turn: TurnLocation | undefined): ActionCardProposal | undefined {
+  if (turn === undefined || turn.end === undefined) return undefined
+  const proposal = proposalOf(view, turn.turn)
+  if (proposal === undefined || !hasClosingTail(turn)) return undefined
+  return proposal
+}
+
 function decisionOf(view: ActionCardView | undefined, cardId: string): ActionCardDecision | undefined {
   return view !== undefined && Object.hasOwn(view.decisions, cardId) ? view.decisions[cardId] : undefined
 }
@@ -199,13 +231,15 @@ function renderDraftSummary(title: string | undefined, brief: string | undefined
 }
 
 function StreamingActionCardFence({
-  code, streaming, sessionId, useBodies, useHandoff, handoff, bind, t,
+  code, streaming, sessionId, useBodies, useHandoff, useChat, useProjection, handoff, bind, t,
 }: {
   readonly code: string
   readonly streaming: boolean
   readonly sessionId: SessionId
   readonly useBodies: InjectFace<FenceInjected>['useBodies']
   readonly useHandoff: InjectFace<FenceInjected>['useHandoff']
+  readonly useChat: PropsRuntime<'conversation.chat.markdown.fence'>['useChat']
+  readonly useProjection: PropsRuntime<'conversation.chat.markdown.fence'>['useProjection']
   readonly handoff: ActionCardHandoffStore
   readonly bind: FenceInjected['bind']
   readonly t: PropsLocale<'actionCards'>['t']
@@ -214,20 +248,35 @@ function StreamingActionCardFence({
   const everStreamedRef = useRef(streaming)
   if (streaming) everStreamedRef.current = true
   const startEpochRef = useRef<number | undefined>(undefined)
+  const ownerTurnRef = useRef<number | undefined>(undefined)
   const draft = useMemo(() => parseActionCardDraft(code), [code])
   const sessionState = useHandoff(states => states.get(sessionId))
   const body = useBodies(bodies => (draft.action === undefined ? undefined : bodies.get(draft.action)))
+  const actionCardsView = useProjection('actionCards')
+  const trackedTurn = useChat((snapshot) => {
+    if (!everStreamedRef.current) return undefined
+    return ownerTurnRef.current ?? openTurnNumber(snapshot.timeline)
+  })
+  if (everStreamedRef.current && ownerTurnRef.current === undefined && trackedTurn !== undefined) {
+    ownerTurnRef.current = trackedTurn
+  }
+  const closingTailReady = useChat((snapshot) => {
+    const turnNumber = ownerTurnRef.current ?? trackedTurn
+    return turnNumber !== undefined && hasClosingTail(snapshot.timeline.turns.get(turnNumber))
+  })
+  // Share the exact render predicate of ActionCardTail so the streaming preview unmounts in the same
+  // render commit that mounts ActionCardTail, eliminating DOM double-card coexistence.
+  const tailReady = trackedTurn !== undefined
+    && closingTailReady
+    && proposalOf(actionCardsView, trackedTurn) !== undefined
 
   useLayoutEffect(() => {
-    if (!streaming) {
-      if (!draft.jsonValid) handoff.release(sessionId, fenceId)
-      return
-    }
-    const claimed = handoff.claim(sessionId, fenceId)
+    if (!streaming || tailReady) return
+    const claimed = handoff.claim(sessionId, fenceId, trackedTurn)
     if (claimed && startEpochRef.current === undefined) {
       startEpochRef.current = handoff.epochOf(sessionId)
     }
-  }, [handoff, sessionId, fenceId, streaming, draft.jsonValid])
+  }, [handoff, sessionId, fenceId, streaming, tailReady, trackedTurn])
 
   useLayoutEffect(() => () => {
     handoff.release(sessionId, fenceId)
@@ -236,15 +285,19 @@ function StreamingActionCardFence({
   const isOwner = sessionState?.activeFenceId === fenceId
   const handedOff = startEpochRef.current !== undefined
     && (sessionState?.handoffEpoch ?? 0) > startEpochRef.current
-  const canShow = everStreamedRef.current && isOwner && !handedOff && (streaming || draft.jsonValid)
+  const canShow = everStreamedRef.current && isOwner && !handedOff && !tailReady && (streaming || draft.jsonValid)
 
   useEffect(() => {
+    if (isOwner && (tailReady || (!streaming && !draft.jsonValid))) {
+      handoff.release(sessionId, fenceId)
+      return
+    }
     if (streaming || !canShow) return
     const timer = setTimeout(() => {
       handoff.release(sessionId, fenceId)
     }, HANDOFF_TIMEOUT_MS)
     return () => { clearTimeout(timer) }
-  }, [streaming, canShow, handoff, sessionId, fenceId])
+  }, [isOwner, tailReady, streaming, draft.jsonValid, canShow, handoff, sessionId, fenceId])
 
   if (!canShow) return null
 
@@ -296,6 +349,8 @@ export function ActionCardFenceBlock(props?: Partial<ActionCardFenceBlockProps>)
     || props.sessionId === undefined
     || props.useBodies === undefined
     || props.useHandoff === undefined
+    || props.useChat === undefined
+    || props.useProjection === undefined
     || props.handoff === undefined
     || props.bind === undefined
     || props.t === undefined
@@ -312,6 +367,8 @@ export function ActionCardFenceBlock(props?: Partial<ActionCardFenceBlockProps>)
       sessionId={props.sessionId}
       useBodies={props.useBodies}
       useHandoff={props.useHandoff}
+      useChat={props.useChat}
+      useProjection={props.useProjection}
       handoff={props.handoff}
       bind={props.bind}
       t={props.t}
@@ -332,8 +389,8 @@ export const HiddenCardBlock = ActionCardFenceBlock
  */
 export function ActionCardTail({ turn, useProjection, ...props }: TailProps) {
   const view = useProjection('actionCards')
-  const proposal = proposalOf(view, turn.turn)
-  return proposal === undefined || turn.end === undefined || turn.data.get('turn-tail')?.closing == null
+  const proposal = tailProposalOf(view, turn)
+  return proposal === undefined
     ? null : <ActionCard {...props} proposal={proposal} decision={decisionOf(view, proposal.cardId)} />
 }
 
@@ -348,9 +405,9 @@ export function ActionCard({ proposal, decision, sessionId, act, bind, useBodies
 } & InjectFace<TailInjected> & PropsLocale<'actionCards'>) {
   const notifyTailMountedRef = useRef(notifyTailMounted)
   notifyTailMountedRef.current = notifyTailMounted
-  useLayoutEffect(() => {
-    notifyTailMountedRef.current?.()
-  }, [proposal.cardId, sessionId])
+  useEffect(() => {
+    notifyTailMountedRef.current?.(proposal.turn)
+  }, [proposal.cardId, proposal.turn, sessionId])
   const body = useBodies(bodies => bodies.get(proposal.action))
   const send = useCallback((verb: string, payload?: ActionCardFields) => act(proposal.cardId, verb, payload), [act, proposal.cardId])
   const summary = <>
